@@ -267,7 +267,6 @@ problems.
     res_vec = workspace.res
 
     rhs_buffer = Matrix{Complex{T}}(undef, N, M0)
-    rhs_iterative = solver_is_iterative ? similar(rhs_buffer) : nothing
     Q_proj = zeros(Complex{T}, N, M0)
     AQ = Matrix{Complex{T}}(undef, N, M0)
     BQ = Matrix{Complex{T}}(undef, N, M0)
@@ -310,17 +309,17 @@ problems.
     empty_dist = -one(T)
     for loop_idx in 0:maxloop
         loop_count = loop_idx
-        fill!(Q_proj, zero(Complex{T}))
+        basis_block = view(Q_basis, :, 1:active_dim)
+        rhs_block = view(rhs_buffer, :, 1:active_dim)
+        shifted_block = view(shifted_solutions, :, 1:active_dim)
+        qproj_block = view(Q_proj, :, 1:active_dim)
+        fill!(qproj_block, zero(Complex{T}))
+        mul!(rhs_block, B, basis_block)
 
         solve_failed = false
         for e in eachindex(Zne)
             z = Zne[e]
             weight = Wne[e]
-            basis_block = view(Q_basis, :, 1:active_dim)
-            rhs_block = view(rhs_buffer, :, 1:active_dim)
-            shifted_block = view(shifted_solutions, :, 1:active_dim)
-            qproj_block = view(Q_proj, :, 1:active_dim)
-            mul!(rhs_block, B, basis_block)
 
             if solver_is_direct
                 try
@@ -340,9 +339,7 @@ problems.
                     break
                 end
             else
-                rhs_iterative_block = view(rhs_iterative, :, 1:active_dim)
-                copyto!(rhs_iterative_block, rhs_block)
-                success = solve_shifted_iterative!(shifted_block, rhs_iterative_block,
+                success = solve_shifted_iterative!(shifted_block, rhs_block,
                                                    A, B, z, _feast_inner_tol(solver_tol == 0.0, tol_value, epsout_val, loop_idx),
                                                    solver_maxiter, solver_restart; workspace=krylov_workspace,
                                                    trial=basis_block)
@@ -723,8 +720,6 @@ function feast_gcsrgv!(A::SparseMatrixCSC{Complex{T},Int}, B::SparseMatrixCSC{Co
         throw(ArgumentError("Krylov.jl is required for iterative FEAST solves. Run `using Krylov` to load the FeastKitKrylovExt extension."))
     tol_value = solver_tol == 0.0 ? T(10.0^(-fpm[3])) : T(solver_tol)
     krylov_workspace = solver_choice === :gmres ? _feast_krylov_workspace(N, T, solver_restart) : nothing
-    current_shift = Ref(zero(Complex{T}))
-    rhs_iterative = solver_is_iterative ? zeros(Complex{T}, N, M0) : nothing
     rhs_buffer = Matrix{Complex{T}}(undef, N, M0)
 
     # Initialize workspace
@@ -779,15 +774,17 @@ function feast_gcsrgv!(A::SparseMatrixCSC{Complex{T},Int}, B::SparseMatrixCSC{Co
                     info[] = Int(Feast_ERROR_LAPACK)
                     break
                 end
-            else
-                current_shift[] = z
             end
             
         elseif ijob[] == Int(Feast_RCI_SOLVE)
-            # Solve sparse linear systems: (Ze*B - A) * X = B * workspace.workc
-            rhs = view(rhs_buffer, :, 1:M0)
-            workc_block = view(workspace.workc, :, 1:M0)
-            mul!(rhs, B, workc_block)
+            # The kernel restores the same active trial vectors at every node
+            # in a sweep. Both shifted solvers preserve the cached B*Q.
+            active = grci_state.active
+            rhs = view(rhs_buffer, :, 1:active)
+            workc_block = view(workspace.workc, :, 1:active)
+            if fpm[50] == 1
+                mul!(rhs, B, workc_block)
+            end
             
             if solver_is_direct
                 factor = factor_cache[current_slot]
@@ -804,9 +801,8 @@ function feast_gcsrgv!(A::SparseMatrixCSC{Complex{T},Int}, B::SparseMatrixCSC{Co
                 end
                 store_factors || (factor_cache[1] = nothing)
             else
-                copyto!(rhs_iterative, rhs)
-                success = solve_shifted_iterative!(workc_block, rhs_iterative,
-                                                   A, B, current_shift[],
+                success = solve_shifted_iterative!(workc_block, rhs,
+                                                   A, B, Ze[],
                                                    _feast_inner_tol(solver_tol == 0.0, tol_value, epsout[], loop[]), solver_maxiter, solver_restart; workspace=krylov_workspace,
                                                    trial=workc_block)
                 if !success
@@ -1080,17 +1076,16 @@ function _feast_sparse_pep!(coeffs::Vector{SparseMatrixCSC{Complex{T},Int}}, d::
 
     # Balance first, as the dense feast_pep! does: solve for μ = λ/γ with
     # coefficients δγ^(k-1) A_k (see _feast_polynomial_balance).
-    γ, δ = _feast_polynomial_balance([T(norm(Ak)) for Ak in coeffs])
-    coeff_scale = [δ * γ^(k - 1) for k in 1:d+1]
+    γ, exponents = _feast_polynomial_balance([T(norm(Ak)) for Ak in coeffs])
 
     # First companion form for P(λ) = A_1 + λA_2 + … + λ^d A_{d+1}:
     #   A_lin = [ 0 I … 0 ; … ; -A_1 … -A_d ],  B_lin = diag(I, …, I, A_{d+1})
     Iblk = sparse(one(CT) * I, N, N)
-    bottom = reduce(hcat, [-coeff_scale[k] .* coeffs[k] for k in 1:d])
+    bottom = reduce(hcat, [.-_feast_scale_complex.(coeffs[k], exponents[k]) for k in 1:d])
     A_lin = d > 1 ?
         vcat(hcat(spzeros(CT, (d - 1) * N, N), blockdiag(ntuple(_ -> Iblk, d - 1)...)),
              bottom) : bottom
-    B_top = coeff_scale[d + 1] .* coeffs[d + 1]
+    B_top = _feast_scale_complex.(coeffs[d + 1], exponents[d + 1])
     B_lin = d > 1 ? blockdiag(ntuple(_ -> Iblk, d - 1)..., B_top) : B_top
 
     result = _feast_with_scaled_contour(fpm, T, γ) do inner

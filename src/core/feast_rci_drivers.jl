@@ -330,12 +330,16 @@ function _feast_symmetric_real(A::AbstractMatrix{T},
             # it per point cost ne - 1 redundant N x N by N x M0 products per
             # refinement loop. The solve below reads `rhs_real` but never writes
             # it, so the cached value survives the sweep.
+            active = rci_state.active
+            rhs_block = view(rhs_real, :, 1:active)
             if fpm[50] == 1
+                trial = view(workspace.work, :, 1:active)
                 if B === nothing
-                    copyto!(rhs_real, workspace.work)
+                    copyto!(rhs_block, trial)
                 else
-                    mul!(rhs_real, B, workspace.work)
+                    mul!(rhs_block, B, trial)
                 end
+                solver_is_direct || copyto!(view(rhs_complex, :, 1:active), rhs_block)
             end
 
             if solver_is_direct
@@ -344,9 +348,10 @@ function _feast_symmetric_real(A::AbstractMatrix{T},
                     info[] = Int(Feast_ERROR_INTERNAL)
                     break
                 end
-                copyto!(workspace.workc, rhs_real)
+                solution = view(workspace.workc, :, 1:active)
+                copyto!(solution, rhs_block)
                 try
-                    _feast_factor_solve!(factor, workspace.workc)
+                    _feast_factor_solve!(factor, solution)
                 catch err
                     @debug "Shifted solve failed" shift=Ze[] exception=err
                     info[] = Int(Feast_ERROR_LAPACK)
@@ -354,9 +359,8 @@ function _feast_symmetric_real(A::AbstractMatrix{T},
                 end
                 store_factors || (factor_cache[current_slot] = nothing)
             else
-                copyto!(rhs_complex, rhs_real)
                 success = _feast_shifted_solve!(workspace.workc, rhs_complex,
-                                                A, B, Ze[], M0,
+                                                A, B, Ze[], active,
                                                 _feast_inner_tol(adaptive_tol, tol_value,
                                                                  epsout[], loop[]),
                                                 solver_maxiter, solver_restart; workspace=krylov_workspace,
@@ -390,6 +394,19 @@ function _feast_symmetric_real(A::AbstractMatrix{T},
     M = completed ? mode[] : 0
     return FeastResult{T, T}(workspace.lambda[1:M], workspace.q[:, 1:M], M,
                              workspace.res[1:M], info[], epsout[], loop[])
+end
+
+# The completed half contour stores z[1:h] followed by their exact conjugates.
+# For a Hermitian pencil, K(conj(z)) = K(z)', so its solve can use the
+# adjoint of the first LU. Other orderings and merely approximate conjugates
+# retain a separate factor per node.
+function _feast_hermitian_factor_count(nodes)
+    n = length(nodes)
+    half = n ÷ 2
+    if iseven(n) && all(i -> nodes[half + i] == conj(nodes[i]), 1:half)
+        return half
+    end
+    return n
 end
 
 """
@@ -447,6 +464,7 @@ function _feast_hermitian_complex(A::AbstractMatrix{Complex{T}},
     store_factors = fpm[10] == 1
     factor_cache = _feast_factor_cache(A, 0)
     current_slot = 1
+    solve_adjoint = false
     # feast_hrci! hands the trial subspace over in workc and expects the solved
     # system back in the same buffer, so the right-hand side needs its own room.
     rhs = Matrix{Complex{T}}(undef, N, M0)
@@ -487,9 +505,18 @@ function _feast_hermitian_complex(A::AbstractMatrix{Complex{T}},
             end
 
             if isempty(factor_cache)
-                factor_cache = _feast_factor_cache(A, store_factors ? fpm[51] : 1)
+                nslots = if !store_factors
+                    1
+                elseif A isa Matrix && T in (Float32, Float64)
+                    _feast_hermitian_factor_count(rci_state.Zne)
+                else
+                    fpm[51]
+                end
+                factor_cache = _feast_factor_cache(A, nslots)
             end
             current_slot = store_factors ? fpm[50] : 1
+            solve_adjoint = current_slot > length(factor_cache)
+            solve_adjoint && (current_slot -= length(factor_cache))
             if !(1 <= current_slot <= length(factor_cache))
                 info[] = Int(Feast_ERROR_INTERNAL)
                 break
@@ -523,11 +550,14 @@ function _feast_hermitian_complex(A::AbstractMatrix{Complex{T}},
             # subspace into workc before each contour point, so B * workc is
             # the same at every point of one sweep. workc is overwritten by the
             # solve, `rhs` is not, so caching it here is safe.
+            active = rci_state.active
+            rhs_block = view(rhs, :, 1:active)
+            solution = view(workspace.workc, :, 1:active)
             if fpm[50] == 1
                 if B === nothing
-                    copyto!(rhs, workspace.workc)
+                    copyto!(rhs_block, solution)
                 else
-                    mul!(rhs, B, workspace.workc)
+                    mul!(rhs_block, B, solution)
                 end
             end
 
@@ -537,9 +567,8 @@ function _feast_hermitian_complex(A::AbstractMatrix{Complex{T}},
                     info[] = Int(Feast_ERROR_INTERNAL)
                     break
                 end
-                copyto!(workspace.workc, rhs)
                 try
-                    _feast_factor_solve!(factor, workspace.workc)
+                    _feast_factor_solve!(solution, solve_adjoint ? adjoint(factor) : factor, rhs_block)
                 catch err
                     @debug "Shifted solve failed" shift=Ze[] exception=err
                     info[] = Int(Feast_ERROR_LAPACK)
@@ -548,7 +577,7 @@ function _feast_hermitian_complex(A::AbstractMatrix{Complex{T}},
                 store_factors || (factor_cache[current_slot] = nothing)
             else
                 success = _feast_shifted_solve!(workspace.workc, rhs, A, B, Ze[],
-                                                M0,
+                                                active,
                                                 _feast_inner_tol(adaptive_tol, tol_value,
                                                                  epsout[], loop[]),
                                                 solver_maxiter,
@@ -581,6 +610,26 @@ function _feast_hermitian_complex(A::AbstractMatrix{Complex{T}},
     return FeastResult{T, Complex{T}}(workspace.lambda[1:M], workspace.q[:, 1:M],
                                       M, workspace.res[1:M], info[], epsout[],
                                       loop[])
+end
+
+# All probes are Rademacher vectors. Accumulate their inner products and the
+# weighted trace in at least Float64, independently of the solve precision.
+function _feast_count_sweep(A, B, contour, probes, rhs, multiplicity)
+    X = similar(rhs)
+    R = promote_type(Float64, real(eltype(X)))
+    total = zero(R)
+    factor = nothing
+    for (z, weight) in zip(contour.Zne, contour.Wne)
+        factor = _feast_refactorize(factor, _feast_shifted_complex(A, B, z), true)
+        copyto!(X, rhs)
+        _feast_factor_solve!(factor, X)
+        trace_probe = zero(Complex{R})
+        @inbounds for i in eachindex(probes, X)
+            trace_probe += real(probes[i]) * X[i]
+        end
+        total += real(weight * trace_probe)
+    end
+    return Float64(multiplicity * total / size(probes, 2))
 end
 
 """
@@ -640,7 +689,18 @@ function feast_estimate_count(A::AbstractMatrix, interval::Tuple{Real,Real};
     Emin < Emax || throw(ArgumentError("interval must satisfy Emin < Emax"))
 
     contour = feast_get_custom_contour(RT, params)
-    contour === nothing && (contour = feast_contour(Emin, Emax, params))
+    multiplicity = 2
+    if contour === nothing
+        contour = feast_contour(Emin, Emax, params)
+    else
+        # Interval half-contours occupy one side of the real axis. A supplied
+        # closed boundary or a path sampling both halves already carries the
+        # full integration weights.
+        ymin, ymax = extrema(imag, contour.Zne)
+        if contour.vertices !== nothing || ymin < 0 < ymax
+            multiplicity = 1
+        end
+    end
 
     p = min(nprobe, N)
     # Rademacher probes: E[v vᵀ] = I, so E[vᵀ P v] = trace(P).
@@ -651,25 +711,7 @@ function feast_estimate_count(A::AbstractMatrix, interval::Tuple{Real,Real};
     end
 
     rhs = B === nothing ? Matrix{Complex{RT}}(V) : Matrix{Complex{RT}}(B * V)
-    acc = zeros(Complex{RT}, N, p)
-    X = Matrix{Complex{RT}}(undef, N, p)
-    factor = nothing
-    for e in eachindex(contour.Zne)
-        shifted = _feast_shifted_complex(A, B, contour.Zne[e])
-        factor = _feast_refactorize(factor, shifted, true)
-        copyto!(X, rhs)
-        _feast_factor_solve!(factor, X)
-        weight = 2 * contour.Wne[e]   # the omitted conjugate half
-        @inbounds for i in eachindex(acc, X)
-            acc[i] += weight * X[i]
-        end
-    end
-
-    total = zero(RT)
-    @inbounds for j in 1:p, i in 1:N
-        total += V[i, j] * real(acc[i, j])
-    end
-    return Float64(total / p)
+    return _feast_count_sweep(A, B, contour, V, rhs, multiplicity)
 end
 
 """
@@ -702,14 +744,5 @@ function feast_estimate_count(A::AbstractMatrix, center::Complex, radius::Real;
     rng = MersenneTwister(hash((N, p, :feast_general_count)))
     probes = Complex{T}.(rand(rng, (-one(T), one(T)), N, p))
     rhs = B_exec === nothing ? copy(probes) : B_exec * probes
-    solutions = similar(rhs)
-    total = zero(Complex{T})
-    factor = nothing
-    for (z, w) in zip(contour.Zne, contour.Wne)
-        factor = _feast_refactorize(factor, _feast_shifted_complex(A_exec, B_exec, z), true)
-        copyto!(solutions, rhs)
-        _feast_factor_solve!(factor, solutions)
-        total += w * dot(probes, solutions)
-    end
-    return Float64(real(total) / p)
+    return _feast_count_sweep(A_exec, B_exec, contour, probes, rhs, 1)
 end

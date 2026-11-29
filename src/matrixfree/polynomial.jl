@@ -1,8 +1,8 @@
-# `scales[k]` multiplies coefficient k (the λ^(k-1) term), for a balanced
+# `exponents[k]` is the binary scaling exponent for coefficient k of the balanced
 # polynomial; see `_feast_polynomial_balance`.
 function _matrix_free_polynomial_companion_operators(
         coeffs_ops::AbstractVector{<:MatrixFreeOperator{Complex{T}}},
-        scales::AbstractVector{T} = ones(T, length(coeffs_ops))) where T<:Real
+        exponents::AbstractVector{Int} = zeros(Int, length(coeffs_ops))) where T<:Real
 
     d = length(coeffs_ops) - 1
     if d < 1
@@ -38,10 +38,10 @@ function _matrix_free_polynomial_companion_operators(
             end
 
             mul!(companion_tmp, coeffs_ops[block+1], companion_x)
-            scale = scales[block+1]
+            exponent = exponents[block+1]
 
             @inbounds for i in 1:N
-                y[last_offset+i] -= scale * companion_tmp[i]
+                y[last_offset+i] -= _feast_scale_complex(companion_tmp[i], exponent)
             end
         end
 
@@ -63,9 +63,9 @@ function _matrix_free_polynomial_companion_operators(
             companion_x[i] = x[last_offset+i]
         end
         mul!(companion_tmp, coeffs_ops[end], companion_x)
-        scale = scales[end]
+        exponent = exponents[end]
         @inbounds for i in 1:N
-            y[last_offset+i] = scale * companion_tmp[i]
+            y[last_offset+i] = _feast_scale_complex(companion_tmp[i], exponent)
         end
 
         return y
@@ -123,7 +123,7 @@ function feast_polynomial(coeffs_ops::Vector{<:MatrixFreeOperator{Complex{T}}},
     # size of the coefficients nor the units of λ affect the solve. Operator
     # sizes come from a few random probes. A caller-supplied `solver` solves
     # the companion system as given, so it is left unbalanced.
-    γ, δ = one(T), one(T)
+    γ, exponents = one(T), zeros(Int, d + 1)
     if !(solver isa Function)
         probes = Matrix{Complex{T}}(undef, N, min(N, 4))
         _feast_seeded_subspace_complex!(probes)
@@ -132,14 +132,13 @@ function feast_polynomial(coeffs_ops::Vector{<:MatrixFreeOperator{Complex{T}}},
             total = zero(T)
             for j in axes(probes, 2)
                 mul!(image, op, view(probes, :, j))
-                total += sum(abs2, image)
+                total = hypot(total, norm(image))
             end
-            sqrt(total) / norm(probes)
+            total / norm(probes)
         end
-        γ, δ = _feast_polynomial_balance(norms)
+        γ, exponents = _feast_polynomial_balance(norms)
     end
-    scales = [δ * γ^(k - 1) for k in 1:d+1]
-    A_comp, B_comp = _matrix_free_polynomial_companion_operators(coeffs_ops, scales)
+    A_comp, B_comp = _matrix_free_polynomial_companion_operators(coeffs_ops, exponents)
 
     # Solve the linearized problem for μ = λ/γ over the scaled search region.
     options = Dict{Symbol,Any}(kwargs)

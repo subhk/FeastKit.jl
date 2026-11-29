@@ -217,7 +217,8 @@ end
         if loop[] >= _FEAST_SPURIOUS_MIN_LOOPS
             kept = _feast_screen_spurious!(state.keep, Q_proj_real, state.Q0, res,
                                            state.M, feast_tolerance(fpm, T),
-                                           lambda, Zne, Wne; half=true, offset=state.offset)
+                                           lambda, Zne, Wne; half=true, offset=state.offset,
+                                           residual_scale=state.res_scale, interval=(Emin, Emax))
             if kept !== nothing
                 # q, lambda and res still hold the previous loop's pairs.
                 M = _feast_compact_pairs!(lambda, q, res, state.keep, state.M)
@@ -448,7 +449,8 @@ end
             epsout[] = maximum(res[1:M])
             state.phase = FEAST_PHASE_IDLE
 
-            eps_tolerance = feast_tolerance(fpm, T)
+            eps_tolerance, _ = _feast_contour_residual_limits(feast_tolerance(fpm, T),
+                                                             state.res_scale, (Emin, Emax))
             maxloop = fpm[4]
             converged = epsout[] <= eps_tolerance
             # A user seed may be nearly/exactly orthogonal to an enclosed
@@ -781,7 +783,8 @@ end
         if loop[] >= _FEAST_SPURIOUS_MIN_LOOPS
             kept = _feast_screen_spurious!(state.keep, Q_proj, state.Q0, res,
                                            state.M, state.eps, lambda, Zne, Wne;
-                                           offset=state.offset)
+                                           offset=state.offset, residual_scale=state.res_scale,
+                                           interval=(Emin, Emax))
             if kept !== nothing
                 M = _feast_compact_pairs!(lambda, q, res, state.keep, state.M)
                 M, converged = _feast_seed_check_result!(lambda, q, res, M, true, state)
@@ -996,7 +999,8 @@ end
             epsout[] = maximum(res[1:M])
             state.phase = FEAST_PHASE_IDLE
 
-            converged = epsout[] <= state.eps
+            convergence_tol, _ = _feast_contour_residual_limits(state.eps, state.res_scale, (Emin, Emax))
+            converged = epsout[] <= convergence_tol
             # As in the real kernel, verify user seeds with independent probes
             # before accepting only the already-converged eigendirections.
             check_subspace = converged && !state.checked_subspace && M < M0 &&
@@ -1706,6 +1710,7 @@ function _ensure_poly_rci_state!(state::FeastPolyRCIState{T}, N::Int,
     state.refine = false
     state.ncols = 0
     state.inside = 0
+    state.unresolved = false
     state.initialized = true
     return state
 end
@@ -1775,7 +1780,6 @@ function _feast_poly_moments_cancel(state::FeastPolyRCIState{T}) where T<:Real
 end
 
 # Did the first sweep's moment S0 cancel to rounding, relative to its terms?
-# (Partial cancellation is harmless: Beyn's rank cut is relative to S0 itself.)
 function _feast_poly_first_moment_lost(state::FeastPolyRCIState{T}) where T<:Real
     isempty(state.moment_mass) && return false
     mass = state.moment_mass[1]
@@ -1821,6 +1825,18 @@ function _feast_beyn_reduce!(state::FeastPolyRCIState{T}, rank_tol::T) where T<:
     copyto!(view(state.basis, :, 1:k), Uk)
     state.rank = k
 
+    if !state.refine && k < size(S0, 2) && size(state.moments, 1) > 1
+        # For independent enclosed eigenvectors, all moment rows lie in the
+        # row space of S0. Opposite residues can cancel in S0 while leaving
+        # a finite higher moment in its null space. The resulting pencil
+        # cannot certify completeness even if every surviving residual is zero.
+        higher = view(state.moments, 2:size(state.moments, 1), :)
+        missing = higher - (higher * Wk) * Wk'
+        state.unresolved = any(axes(missing, 1)) do j
+            norm(view(missing, j, :)) > sqrt(eps(T)) * state.moment_mass[j + 1]
+        end
+    end
+
     # B = Ukᴴ S1 Wk Σk⁻¹
     B = (Uk' * S1) * Wk
     @inbounds for j in 1:k
@@ -1830,6 +1846,35 @@ function _feast_beyn_reduce!(state::FeastPolyRCIState{T}, rank_tol::T) where T<:
         end
     end
     return k, B
+end
+
+# Finite quadrature can fill the null space of S0 and turn a cancelled pair
+# into a spurious exterior Ritz value. Check that the enclosed candidates and
+# any residual-verified exterior pairs explain the first moment. This catches
+# missing directions even when S0 has full column rank. The threshold is the
+# same fraction of the quadrature terms used to recognize cancelled moments.
+function _feast_poly_missing_direction(state::FeastPolyRCIState{T}, q, res, tol) where T
+    m, k = state.inside, state.ncols
+    usable = [j for j in 1:k if j <= m || res[j] <= sqrt(tol)]
+    F = qr(q[:, usable], ColumnNorm())
+    diagonal = abs.(diag(F.R))
+    rank = count(>(sqrt(eps(T)) * maximum(diagonal)), diagonal)
+    rank == size(q, 1) && return false
+    probe = (F.Q' * state.probe)[1:rank]
+    image = (F.Q' * state.S1)[1:rank, :]
+    missing = view(state.moments, 2, :) - vec(probe' * image)
+    return norm(missing) > T(1e-2) * state.moment_mass[2]
+end
+
+# Keep the analytic ellipse for built-in quadrature and the exact boundary of
+# a registered shape; explicit-node RCI calls instead use their supplied polygon.
+function _feast_poly_contour(Emid::Complex{T}, r::T, fpm) where T
+    contour = feast_get_custom_contour(T, fpm)
+    if contour === nothing
+        contour = feast_gcontour(Emid, r, fpm)
+        return contour.Zne, contour.Wne, nothing
+    end
+    return contour.Zne, contour.Wne, something(contour.vertices, contour.Zne)
 end
 
 function feast_grcipevx!(ijob::Ref{Int}, dmax::Int, N::Int, Ze::Ref{Complex{T}},
@@ -1846,7 +1891,7 @@ function feast_grcipevx!(ijob::Ref{Int}, dmax::Int, N::Int, Ze::Ref{Complex{T}},
     contour_weights = _feast_poly_contour_vector(T, Wne)
     _feast_poly_grci!(ijob, dmax, N, Ze, work, workc, Aq, Bq, fpm, epsout, loop,
                       Emid, r, M0, lambda, q, mode, res, info,
-                      contour_nodes, contour_weights; state=state)
+                      contour_nodes, contour_weights; boundary=contour_nodes, state=state)
 end
 
 function feast_grcipev!(ijob::Ref{Int}, dmax::Int, N::Int, Ze::Ref{Complex{T}},
@@ -1857,10 +1902,10 @@ function feast_grcipev!(ijob::Ref{Int}, dmax::Int, N::Int, Ze::Ref{Complex{T}},
                         lambda::Vector{Complex{T}}, q::Matrix{Complex{T}},
                         mode::Ref{Int}, res::Vector{T}, info::Ref{Int};
                         state::FeastPolyRCIState{T}=FeastPolyRCIState{T}()) where T<:Real
-    contour = feast_gcontour(Emid, r, fpm)
-    feast_grcipevx!(ijob, dmax, N, Ze, work, workc, Aq, Bq, fpm, epsout, loop,
-                    Emid, r, M0, lambda, q, mode, res, info,
-                    contour.Zne, contour.Wne; state=state)
+    nodes, weights, boundary = _feast_poly_contour(Emid, r, fpm)
+    _feast_poly_grci!(ijob, dmax, N, Ze, work, workc, Aq, Bq, fpm, epsout, loop,
+                      Emid, r, M0, lambda, q, mode, res, info,
+                      nodes, weights; boundary=boundary, state=state)
 end
 
 function feast_srcipevx!(ijob::Ref{Int}, dmax::Int, N::Int, Ze::Ref{Complex{T}},
@@ -1877,7 +1922,7 @@ function feast_srcipevx!(ijob::Ref{Int}, dmax::Int, N::Int, Ze::Ref{Complex{T}},
     contour_weights = _feast_poly_contour_vector(T, Wne)
     _feast_poly_grci!(ijob, dmax, N, Ze, work, workc, Aq, Bq, fpm, epsout, loop,
                       Emid, T(r), M0, lambda, q, mode, res, info,
-                      contour_nodes, contour_weights; state=state)
+                      contour_nodes, contour_weights; boundary=contour_nodes, state=state)
 end
 
 function feast_srcipev!(ijob::Ref{Int}, dmax::Int, N::Int, Ze::Ref{Complex{T}},
@@ -1888,10 +1933,8 @@ function feast_srcipev!(ijob::Ref{Int}, dmax::Int, N::Int, Ze::Ref{Complex{T}},
                         lambda::Vector{Complex{T}}, q::Matrix{Complex{T}},
                         mode::Ref{Int}, res::Vector{T}, info::Ref{Int};
                         state::FeastPolyRCIState{T}=FeastPolyRCIState{T}()) where T<:Real
-    contour = feast_gcontour(Emid, T(r), fpm)
-    feast_srcipevx!(ijob, dmax, N, Ze, work, workc, Aq, Bq, fpm, epsout, loop,
-                    Emid, r, M0, lambda, q, mode, res, info,
-                    contour.Zne, contour.Wne; state=state)
+    feast_grcipev!(ijob, dmax, N, Ze, work, workc, Aq, Bq, fpm, epsout, loop,
+                   Emid, T(r), M0, lambda, q, mode, res, info; state=state)
 end
 
 @views function _feast_poly_grci!(ijob::Ref{Int}, dmax::Int, N::Int,
@@ -1906,7 +1949,7 @@ end
                                   q::Matrix{Complex{T}}, mode::Ref{Int},
                                   res::Vector{T}, info::Ref{Int},
                                   Zne::Vector{Complex{T}},
-                                  Wne::Vector{Complex{T}};
+                                  Wne::Vector{Complex{T}}; boundary=nothing,
                                   state::FeastPolyRCIState{T}=FeastPolyRCIState{T}()) where T<:Real
 
     # Use fpm slots 50-64 for internal state storage
@@ -1919,6 +1962,11 @@ end
         feastdefault!(fpm)
 
         info[] = Int(Feast_SUCCESS)
+
+        if boundary !== nothing
+            validate_contour(Zne, Wne)
+            length(boundary) >= 3 || throw(ArgumentError("A custom polynomial contour needs at least three boundary points"))
+        end
 
         if dmax < 1
             info[] = Int(Feast_ERROR_INTERNAL)
@@ -2121,7 +2169,9 @@ end
             # contour track the nearby spectrum the way the extra columns of a
             # linear FEAST subspace do. Inside ones go first, then the rest by
             # distance from the region.
-            inside = [isfinite(λ) && _feast_inside_general_region(λ, Emid, r, fpm) for λ in λ_red]
+            inside = [isfinite(λ) && (boundary === nothing ?
+                      feast_inside_gcontour(λ, Emid, r; fpm=fpm) :
+                      _feast_inside_polygon(Complex{T}(λ), boundary)) for λ in λ_red]
             order = sortperm(collect(1:k); by=i -> (inside[i] ? 0 : 1,
                                                     isfinite(μ_red[i]) ? abs(μ_red[i]) : T(Inf)))
             basis = view(state.basis, :, 1:k)
@@ -2196,6 +2246,9 @@ end
 
         eps_tolerance = feast_tolerance(fpm, T)
         maxloop = max(1, fpm[4])
+        if M > 0 && !state.refine && dmax > 1 && !state.unresolved
+            state.unresolved = _feast_poly_missing_direction(state, q, res, eps_tolerance)
+        end
 
         if M == 0
             # On the first sweep the moments of an integrand without poles
@@ -2209,18 +2262,18 @@ end
             # reduced pencil has nothing to work with, and refinement only
             # corrects the pairs that pencil produced -- here rounding noise.
             lost = !empty && !state.refine && _feast_poly_first_moment_lost(state)
-            if empty || lost || loop[] >= maxloop
+            if empty || lost || state.unresolved || loop[] >= maxloop
                 epsout[] = zero(T)
                 mode[] = 0
-                info[] = empty ? Int(Feast_SUCCESS) : Int(Feast_ERROR_NO_CONVERGENCE)
+                info[] = empty && !state.unresolved ? Int(Feast_SUCCESS) : Int(Feast_ERROR_NO_CONVERGENCE)
                 ijob[] = Int(Feast_RCI_DONE)
                 fpm[53] = 0
                 state.initialized = false
                 return
             end
         else
-            converged = epsout[] <= eps_tolerance
-            if converged || loop[] >= maxloop
+            converged = epsout[] <= eps_tolerance && !state.unresolved
+            if converged || state.unresolved || loop[] >= maxloop
                 feast_sort_general!(lambda, q, res, M)
                 mode[] = M
                 # A full-rank moment may hide additional roots. Only a linear

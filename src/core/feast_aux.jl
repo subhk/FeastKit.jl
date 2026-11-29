@@ -427,8 +427,10 @@ function _feast_inside_polygon(z::Complex{T}, nodes::AbstractVector{Complex{T}})
     # expands tiny contours; cross products in the original units can also
     # underflow/overflow. Translation prevents a large offset from setting the
     # tolerance for a small local polygon.
-    origin = nodes[1]
-    scale = abs(z - origin)
+    # Evaluate short edges and their cross products in at least Float32.
+    R = promote_type(T, Float32)
+    origin = Complex{R}(nodes[1])
+    scale = abs(Complex{R}(z) - origin)
     for node in nodes
         isfinite(node) || return false
         scale = max(scale, abs(node - origin))
@@ -436,14 +438,14 @@ function _feast_inside_polygon(z::Complex{T}, nodes::AbstractVector{Complex{T}})
     isfinite(scale) || return false
     iszero(scale) && return true
     point = (z - origin) / scale
-    tol = T(32) * eps(T)
+    tol = R(32) * eps(R)
     inside = false
     a = (nodes[end] - origin) / scale
     for node in nodes
         b = (node - origin) / scale
         edge = b - a
         offset = point - a
-        if abs(edge) <= tol
+        if iszero(edge)
             abs(offset) <= tol && return true
         else
             cross = real(edge)*imag(offset) - imag(edge)*real(offset)
@@ -491,24 +493,16 @@ function feast_clear_all_contours!()
 end
 
 function with_custom_contour(solver::Function, fpm::Vector{Int}, contour::FeastContour{T}) where T<:Real
-    old_id = fpm[29]  # Save custom contour ID (0 = none, >0 = contour ID)
+    old_id = fpm[29]
     old_ne = fpm[2]
-    old_contour = old_id > 0 ?
-        lock(() -> get(FEAST_CUSTOM_CONTOURS, old_id, nothing), _feast_contour_lock) :
-        nothing
-    feast_set_custom_contour!(fpm, contour)
+    # A copy of fpm may still be using old_id. Give this scope a separate
+    # registration so the original contour stays available throughout.
+    fpm[29] = 0
     try
+        feast_set_custom_contour!(fpm, contour)
         return solver()
     finally
-        # Drop the temporary contour and put the caller's back under its
-        # original ID. Re-registering it under a fresh ID would leave any other
-        # copy of fpm still holding old_id pointing at nothing.
         feast_clear_custom_contour!(fpm)
-        if old_contour !== nothing
-            lock(_feast_contour_lock) do
-                FEAST_CUSTOM_CONTOURS[old_id] = old_contour
-            end
-        end
         fpm[29] = old_id
         fpm[2] = old_ne
     end

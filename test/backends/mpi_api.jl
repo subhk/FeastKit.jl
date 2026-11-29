@@ -28,6 +28,25 @@ function test_mpi_api(comm)
             end
         end
     end
+    @testset "Root-only contour with automatic subspace sizing" begin
+        A = Matrix(Diagonal(ComplexF64.(1:30)))
+        params = feastinit().fpm
+        solve() = feast_general(A, 1.0+0im, 0.1; fpm=params, backend=:mpi, comm,
+                                subspace_size=:auto)
+        c = feast_circle(10.0, 8.5; n=32)
+        r = MPI.Comm_rank(comm) == 0 ? FeastKit.with_custom_contour(solve, params, c) : solve()
+        @test r.converged
+        @test sort(real.(r.values)) ≈ 2:18
+
+        # A singular shift during the root's count estimate must fail on every
+        # rank before they enter the solve with incompatible state.
+        c.Zne[1] = 2
+        @test_throws ArgumentError if MPI.Comm_rank(comm) == 0
+            FeastKit.with_custom_contour(solve, params, c)
+        else
+            solve()
+        end
+    end
     @testset "Rectangle geometry broadcast from a nonzero root" begin
         root = MPI.Comm_size(comm)-1
         A = Matrix(Diagonal(ComplexF64[0, 0.99+0.99im, 2]))

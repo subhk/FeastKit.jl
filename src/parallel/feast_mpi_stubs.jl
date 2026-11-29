@@ -75,6 +75,7 @@ function _mpi_initialized end
 function _mpi_world_comm end
 function _mpi_comm_rank end
 function _mpi_comm_size end
+function _mpi_auto_sizing end
 
 # Driver entry points implemented by FeastKitMPIExt.
 function mpi_feast end

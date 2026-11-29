@@ -6,6 +6,20 @@
 # systems are expanded into gbtrf!/gbtrs! storage before factorization.
 
 
+# LAPACK's banded LU supports single and double precision. Keep the public
+# Float16 workspace and result types, and widen its shifted factors and RHS.
+function _feast_band_ldiv!(kl, ku, n, factor::Matrix{T}, piv,
+                           rhs::AbstractMatrix{T}) where T
+    return LinearAlgebra.LAPACK.gbtrs!('N', kl, ku, n, factor, piv, rhs)
+end
+
+function _feast_band_ldiv!(kl, ku, n, factor::Matrix{ComplexF32}, piv,
+                           rhs::AbstractMatrix{ComplexF16})
+    work = Matrix{ComplexF32}(rhs)
+    _feast_band_ldiv!(kl, ku, n, factor, piv, work)
+    return copyto!(rhs, work)
+end
+
 function feast_sbgv!(A::Matrix{T}, B::Matrix{T}, kla::Int, klb::Int,
                      Emin::T, Emax::T, M0::Int, fpm::Vector{Int};
                      solver::Symbol = :direct,
@@ -59,7 +73,8 @@ function feast_sbgv!(A::Matrix{T}, B::Matrix{T}, kla::Int, klb::Int,
     ku = kl
     ldab = 2 * kl + ku + 1
     store_factors = fpm[10] == 1
-    banded_factor_cache = Matrix{Complex{T}}[]
+    factor_type = Complex{promote_type(Float32, T)}
+    banded_factor_cache = Matrix{factor_type}[]
     banded_ipiv_cache = Vector{Vector{LinearAlgebra.BlasInt}}(undef, 0)
     banded_factorized = falses(0)
     if solver_is_direct
@@ -68,7 +83,7 @@ function feast_sbgv!(A::Matrix{T}, B::Matrix{T}, kla::Int, klb::Int,
         # fpm[10] = 0 keeps a single band-factor slot instead of one per
         # contour point, at the cost of refactorizing on every visit.
         nslots = store_factors ? length(contour.Zne) : 1
-        banded_factor_cache = [Matrix{Complex{T}}(undef, ldab, N) for _ in 1:nslots]
+        banded_factor_cache = [Matrix{factor_type}(undef, ldab, N) for _ in 1:nslots]
         banded_ipiv_cache = Vector{Vector{LinearAlgebra.BlasInt}}(undef, nslots)
         banded_factorized = falses(nslots)
     end
@@ -159,11 +174,9 @@ function feast_sbgv!(A::Matrix{T}, B::Matrix{T}, kla::Int, klb::Int,
 
             if solver_is_direct
                 try
-                    # gbtrs! requires m parameter and returns the solution matrix (not info code)
-                    LinearAlgebra.LAPACK.gbtrs!('N', kl, ku, N,
-                                                banded_factor_cache[current_factor_idx],
-                                                banded_ipiv_cache[current_factor_idx],
-                                                view(workspace.workc, :, 1:M0))
+                    _feast_band_ldiv!(kl, ku, N, banded_factor_cache[current_factor_idx],
+                                      banded_ipiv_cache[current_factor_idx],
+                                      view(workspace.workc, :, 1:M0))
                 catch e
                     if isa(e, LinearAlgebra.SingularException) || isa(e, LinearAlgebra.LAPACKException)
                         info[] = Int(Feast_ERROR_LAPACK)
@@ -245,9 +258,10 @@ end
     end
 end
 
-function fill_shifted_banded!(dest::Matrix{Complex{T}}, A::Matrix{T}, B::Matrix{T},
-                              kla::Int, klb::Int, kl::Int, z::Complex{T}) where T<:Real
-    fill!(dest, zero(Complex{T}))
+function fill_shifted_banded!(dest::Matrix{S}, A::Matrix{T}, B::Matrix{T},
+                              kla::Int, klb::Int, kl::Int, z::Complex{T}) where {T<:Real,S<:Complex}
+    shift = S(z)
+    fill!(dest, zero(S))
     N = size(dest, 2)
     ku = kl
     # LAPACK's gbtrf! storage reserves the first `kl` rows for fill-in, so the
@@ -261,7 +275,7 @@ function fill_shifted_banded!(dest::Matrix{Complex{T}}, A::Matrix{T}, B::Matrix{
         for i in imin:imax
             a_val = (abs(i - j) <= kla) ? symmetric_banded_get(A, kla, i, j) : zero_T
             b_val = (abs(i - j) <= klb) ? symmetric_banded_get(B, klb, i, j) : zero_T
-            dest[offset + i - j, j] = z * b_val - a_val
+            dest[offset + i - j, j] = shift * b_val - a_val
         end
     end
 
@@ -302,12 +316,13 @@ end
     end
 end
 
-function fill_shifted_general_banded!(dest::Matrix{Complex{T}},
+function fill_shifted_general_banded!(dest::Matrix{S},
                                       A::Matrix{Complex{T}},
                                       B::Union{Matrix{Complex{T}},Nothing},
                                       ka::Int, kb::Int, kl::Int,
-                                      z::Complex{T}) where T<:Real
-    fill!(dest, zero(Complex{T}))
+                                      z::Complex{T}) where {T<:Real,S<:Complex}
+    shift = S(z)
+    fill!(dest, zero(S))
     N = size(dest, 2)
     ku = kl
     offset = kl + ku + 1
@@ -320,7 +335,7 @@ function fill_shifted_general_banded!(dest::Matrix{Complex{T}},
             b_val = B === nothing ?
                     (i == j ? one(Complex{T}) : zero(Complex{T})) :
                     general_banded_get(B, kb, i, j)
-            dest[offset + i - j, j] = z * b_val - a_val
+            dest[offset + i - j, j] = shift * b_val - a_val
         end
     end
 
@@ -543,12 +558,13 @@ end
     end
 end
 
-function fill_shifted_hermitian_banded!(dest::Matrix{Complex{T}},
+function fill_shifted_hermitian_banded!(dest::Matrix{S},
                                         A::Matrix{Complex{T}},
                                         B::Union{Matrix{Complex{T}},Nothing},
                                         ka::Int, kb::Int, kl::Int,
-                                        z::Complex{T}) where T<:Real
-    fill!(dest, zero(Complex{T}))
+                                        z::Complex{T}) where {T<:Real,S<:Complex}
+    shift = S(z)
+    fill!(dest, zero(S))
     N = size(dest, 2)
     ku = kl
     offset = kl + ku + 1
@@ -561,19 +577,20 @@ function fill_shifted_hermitian_banded!(dest::Matrix{Complex{T}},
             b_val = B === nothing ?
                     (i == j ? one(Complex{T}) : zero(Complex{T})) :
                     hermitian_banded_get(B, kb, i, j)
-            dest[offset + i - j, j] = z * b_val - a_val
+            dest[offset + i - j, j] = shift * b_val - a_val
         end
     end
 
     return dest
 end
 
-function fill_shifted_complex_symmetric_banded!(dest::Matrix{Complex{T}},
+function fill_shifted_complex_symmetric_banded!(dest::Matrix{S},
                                                 A::Matrix{Complex{T}},
                                                 B::Union{Matrix{Complex{T}},Nothing},
                                                 ka::Int, kb::Int, kl::Int,
-                                                z::Complex{T}) where T<:Real
-    fill!(dest, zero(Complex{T}))
+                                                z::Complex{T}) where {T<:Real,S<:Complex}
+    shift = S(z)
+    fill!(dest, zero(S))
     N = size(dest, 2)
     ku = kl
     offset = kl + ku + 1
@@ -586,7 +603,7 @@ function fill_shifted_complex_symmetric_banded!(dest::Matrix{Complex{T}},
             b_val = B === nothing ?
                     (i == j ? one(Complex{T}) : zero(Complex{T})) :
                     complex_symmetric_banded_get(B, kb, i, j)
-            dest[offset + i - j, j] = z * b_val - a_val
+            dest[offset + i - j, j] = shift * b_val - a_val
         end
     end
 
@@ -673,20 +690,22 @@ function _feast_banded_complex_hermitian(A::Matrix{Complex{T}},
         _feast_residual_scale(Emin, Emax))
     keep = Vector{Bool}(undef, M0)
     store_factors = fpm[10] == 1
-    banded_factor_cache = Matrix{Complex{T}}[]
+    factor_type = Complex{promote_type(Float32, T)}
+    banded_factor_cache = Matrix{factor_type}[]
     banded_ipiv_cache = Vector{Vector{LinearAlgebra.BlasInt}}(undef, 0)
     banded_factorized = falses(0)
     if solver_is_direct
         # fpm[10] = 0 keeps a single band-factor slot instead of one per
         # contour point, at the cost of refactorizing on every visit.
         nslots = store_factors ? length(Zne) : 1
-        banded_factor_cache = [Matrix{Complex{T}}(undef, ldab, N) for _ in 1:nslots]
+        banded_factor_cache = [Matrix{factor_type}(undef, ldab, N) for _ in 1:nslots]
         banded_ipiv_cache = Vector{Vector{LinearAlgebra.BlasInt}}(undef, nslots)
         banded_factorized = falses(nslots)
     end
 
     maxloop = fpm[4]
     eps_tol = feast_tolerance(fpm, T)
+    convergence_tol, _ = _feast_contour_residual_limits(eps_tol, res_scale, (Emin, Emax))
     epsout_val = T(Inf)
     info_code = Int(Feast_SUCCESS)
     loop_count = 0
@@ -731,9 +750,8 @@ function _feast_banded_complex_hermitian(A::Matrix{Complex{T}},
                         banded_ipiv_cache[slot] = banded_ipiv
                         banded_factorized[slot] = store_factors
                     end
-                    LinearAlgebra.LAPACK.gbtrs!('N', kl, ku, N, shifted_factor,
-                                                banded_ipiv_cache[slot],
-                                                solutions_block)
+                    _feast_band_ldiv!(kl, ku, N, shifted_factor, banded_ipiv_cache[slot],
+                                      solutions_block)
                 catch err
                     info_code = Int(Feast_ERROR_LAPACK)
                     @warn "Hermitian banded direct solve failed for shift $z" exception=err
@@ -765,7 +783,8 @@ function _feast_banded_complex_hermitian(A::Matrix{Complex{T}},
         # the previous loop's Ritz vectors (Q_basis).
         if loop_idx >= _FEAST_SPURIOUS_MIN_LOOPS
             kept = _feast_screen_spurious!(keep, Q_proj, Q_basis, res_vec, M_found, eps_tol,
-                                           lambda_vec, Zne, Wne; offset=offset)
+                                           lambda_vec, Zne, Wne; offset=offset, residual_scale=res_scale,
+                                           interval=(Emin, Emax))
             if kept !== nothing
                 # The solves overwrote `solutions`; the pairs live in Q_basis.
                 copyto!(view(solutions, :, 1:M_found), view(Q_basis, :, 1:M_found))
@@ -881,7 +900,7 @@ function _feast_banded_complex_hermitian(A::Matrix{Complex{T}},
 
             epsout_val = max_res
             M_found = M
-            if epsout_val <= eps_tol
+            if epsout_val <= convergence_tol
                 info_code = _feast_exit_info(true, M, M0, N)
                 break
             end
@@ -1001,14 +1020,15 @@ required for complex-symmetric pencils.
     keep = Vector{Bool}(undef, M0)
     empty_region = false
     store_factors = fpm[10] == 1
-    banded_factor_cache = Matrix{Complex{T}}[]
+    factor_type = Complex{promote_type(Float32, T)}
+    banded_factor_cache = Matrix{factor_type}[]
     banded_ipiv_cache = Vector{Vector{LinearAlgebra.BlasInt}}(undef, 0)
     banded_factorized = falses(0)
     if solver_is_direct
         # fpm[10] = 0 keeps a single band-factor slot instead of one per
         # contour point, at the cost of refactorizing on every visit.
         nslots = store_factors ? length(Zne) : 1
-        banded_factor_cache = [Matrix{Complex{T}}(undef, ldab, N) for _ in 1:nslots]
+        banded_factor_cache = [Matrix{factor_type}(undef, ldab, N) for _ in 1:nslots]
         banded_ipiv_cache = Vector{Vector{LinearAlgebra.BlasInt}}(undef, nslots)
         banded_factorized = falses(nslots)
     end
@@ -1057,8 +1077,8 @@ required for complex-symmetric pencils.
                         banded_ipiv_cache[slot] = banded_ipiv
                         banded_factorized[slot] = store_factors
                     end
-                    LinearAlgebra.LAPACK.gbtrs!('N', kl, ku, N, shifted_factor,
-                                                banded_ipiv_cache[slot], shifted_block)
+                    _feast_band_ldiv!(kl, ku, N, shifted_factor, banded_ipiv_cache[slot],
+                                      shifted_block)
                 catch err
                     info_code = Int(Feast_ERROR_LAPACK)
                     @warn "Complex-symmetric banded direct solve failed for shift $z" exception=err
@@ -1301,14 +1321,15 @@ to the dense GMRES path used by the existing dense general solver.
     contour = feast_get_custom_contour(T, fpm)
     contour === nothing && (contour = feast_gcontour(Emid, r, fpm))
     store_factors = fpm[10] == 1
-    banded_factor_cache = Matrix{Complex{T}}[]
+    factor_type = Complex{promote_type(Float32, T)}
+    banded_factor_cache = Matrix{factor_type}[]
     banded_ipiv_cache = Vector{Vector{LinearAlgebra.BlasInt}}(undef, 0)
     banded_factorized = falses(0)
     if solver_is_direct
         # fpm[10] = 0 keeps a single band-factor slot instead of one per
         # contour point, at the cost of refactorizing on every visit.
         nslots = store_factors ? length(contour.Zne) : 1
-        banded_factor_cache = [Matrix{Complex{T}}(undef, ldab, N) for _ in 1:nslots]
+        banded_factor_cache = [Matrix{factor_type}(undef, ldab, N) for _ in 1:nslots]
         banded_ipiv_cache = Vector{Vector{LinearAlgebra.BlasInt}}(undef, nslots)
         banded_factorized = falses(nslots)
     end
@@ -1401,9 +1422,8 @@ to the dense GMRES path used by the existing dense general solver.
                 try
                     copyto!(workc_block, rhs_block)
                     shifted_factor = banded_factor_cache[current_factor_idx]
-                    LinearAlgebra.LAPACK.gbtrs!('N', kl, ku, N, shifted_factor,
-                                                banded_ipiv_cache[current_factor_idx],
-                                                workc_block)
+                    _feast_band_ldiv!(kl, ku, N, shifted_factor, banded_ipiv_cache[current_factor_idx],
+                                      workc_block)
                 catch e
                     if isa(e, LinearAlgebra.SingularException) || isa(e, LinearAlgebra.LAPACKException)
                         info[] = Int(Feast_ERROR_LAPACK)

@@ -11,24 +11,38 @@ function _feast_auto_solve(A, B, region, options; M0=nothing,
     limit isa Integer && !(limit isa Bool) && 0 < limit <= N ||
         throw(ArgumentError("max_subspace_size must be an integer between 1 and the matrix dimension"))
     params = _feast_named_parameters(options.fpm; tol=options.tol, maxiter=options.maxiter,
-                                     quadrature_points=options.quadrature_points, general=general,
+                                     quadrature_points=options.quadrature_points, general,
                                      mixed_precision=get(options, :mixed_precision, nothing))
-    _feast_solver_options(options.solver, options.solver_opts; matrix_free=!(A isa AbstractMatrix))
+    solver_options = _feast_solver_options(options.solver, options.solver_opts;
+                                           matrix_free=!(A isa AbstractMatrix))
     initial = options.initial_subspace
     initial === nothing || initial isa AbstractMatrix ||
         throw(ArgumentError("initial_subspace must be a matrix"))
     seed_width = initial === nothing ? 0 : size(initial, 2)
     seed_width <= limit || throw(ArgumentError("initial_subspace exceeds max_subspace_size"))
-    estimate = if A isa AbstractMatrix
-        general ? feast_estimate_count(A, region...; B=B, fpm=params, nprobe=min(8,N)) :
-                  feast_estimate_count(A, region; B=B, fpm=params, nprobe=min(8,N))
+    if A isa AbstractMatrix
+        function initial_sizing()
+            estimate = general ? feast_estimate_count(A, region...; B, fpm=params, nprobe=min(8,N)) :
+                                 feast_estimate_count(A, region; B, fpm=params, nprobe=min(8,N))
+            isfinite(estimate) || throw(ArgumentError("Eigenvalue count estimate is not finite; specify subspace_size explicitly"))
+            proposed = max(4, seed_width + 2, ceil(Int, 1.5 * clamp(estimate, 0, N)) + 2)
+            return min(limit, proposed), limit
+        end
+        # The MPI root owns the contour (including its process-local registration).
+        # The resulting width and cap must agree through all collective retries.
+        requested = _normalize_backend(options.parallel, options.backend)
+        mpi_sizing = requested in (:auto, :mpi) && _mpi_backend_ready(options.comm) &&
+                     _mpi_extension_loaded() &&
+                     _feast_backend_control_issue(:mpi, solver_options, A, params, initial; general) === nothing
+        width, limit = if mpi_sizing
+            _mpi_auto_sizing(initial_sizing, options.comm)
+        else
+            initial_sizing()
+        end
     else
-        # Matrix-free operators have no direct factorization for a cheap count
-        # estimate. Start with the usual width, then use saturation feedback.
-        6.0
+        # Matrix-free sizing starts with the usual estimate of six eigenvalues.
+        width = min(limit, max(11, seed_width + 2))
     end
-    isfinite(estimate) || throw(ArgumentError("Eigenvalue count estimate is not finite; specify subspace_size explicitly"))
-    width = min(limit, max(4, seed_width + 2, ceil(Int, 1.5 * clamp(estimate, 0, N)) + 2))
     while true
         opts = (; options..., fpm=copy(params), subspace_size=width)
         args = B === nothing ? (A,) : (A, B)

@@ -28,21 +28,16 @@ function _feast_prepare_assembled(A; parallel, backend, strict_backend, comm,
     allow_backend_fallback = _allow_backend_fallback(parallel, backend, strict_backend)
     backend_choice = _select_parallel_backend(requested, comm;
                                               allow_fallback=allow_backend_fallback)
-    backend_choice = _feast_solver_backend(backend_choice, options.solver_options,
-                                           A, allow_backend_fallback; general=general)
     if options.params[42] == 1
         options.solver_options.solver === :direct || throw(ArgumentError("mixed_precision requires solver=:direct"))
         materialized = _materialize_matrix(A; dense=true)
         materialized isa Matrix && eltype(materialized) in (Float64,ComplexF64) ||
             throw(ArgumentError("mixed_precision requires dense Float64 or ComplexF64 matrices"))
-        backend_choice = _feast_backend_or_serial(backend_choice,
-            backend_choice === :serial ? nothing : "mixed_precision currently requires backend=:serial",
-            allow_backend_fallback)
     end
+    issue = _feast_backend_control_issue(backend_choice, options.solver_options, A,
+                                         options.params, initial_subspace; general)
+    backend_choice = _feast_backend_or_serial(backend_choice, issue, allow_backend_fallback)
     if initial_subspace !== nothing
-        backend_choice = _feast_backend_or_serial(backend_choice,
-            backend_choice === :serial ? nothing : "initial_subspace currently requires backend=:serial",
-            allow_backend_fallback)
         options = (; options..., solver_options=(; options.solver_options..., initial_subspace))
     end
     return (; options..., backend_choice, allow_backend_fallback)

@@ -195,6 +195,7 @@ function _pfeast_real_symmetric!(A::AbstractMatrix{T}, B::AbstractMatrix{T},
     res_scale = _feast_residual_floor(
         _feast_spectral_scale(A, B_is_identity ? nothing : B, Q),
         _feast_residual_scale(Emin, Emax))
+    convergence_tol, _ = _feast_contour_residual_limits(eps_tol, res_scale, (Emin, Emax))
     verbose && println("$name: $(length(Zne)) contour points, threads=$(Threads.nthreads())")
 
     try
@@ -223,7 +224,8 @@ function _pfeast_real_symmetric!(A::AbstractMatrix{T}, B::AbstractMatrix{T},
             # filter response separates genuine pairs from spurious ones.
             if loop >= _FEAST_SPURIOUS_MIN_LOOPS
                 kept = _feast_screen_spurious!(keep, qf, qblk, res, M_found, eps_tol,
-                                               lambda, Zne, Wne; half=true, offset=offset)
+                                               lambda, Zne, Wne; half=true, offset=offset,
+                                               residual_scale=res_scale, interval=(Emin, Emax))
                 if kept !== nothing
                     M = _feast_compact_pairs!(lambda, q, res, keep, M_found)
                     M > 1 && feast_sort!(lambda, q, res, M)
@@ -315,7 +317,7 @@ function _pfeast_real_symmetric!(A::AbstractMatrix{T}, B::AbstractMatrix{T},
                 epsout = maximum(view(res, 1:M))
                 M_found = M
 
-                if epsout <= eps_tol
+                if epsout <= convergence_tol
                     feast_sort!(lambda, q, res, M)
                     return FeastResult{T, T}(lambda[1:M], q[:, 1:M], M, res[1:M],
                                              _feast_exit_info(true, M, M0, N), epsout, loop)

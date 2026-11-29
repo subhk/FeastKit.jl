@@ -9,6 +9,13 @@ struct FeastIterativeSolver{F} <: Function
 end
 (s::FeastIterativeSolver)(Y, z, X) = s.solve(Y, z, X)
 
+struct FeastInnerSolveFailure <: Exception
+    method::Symbol
+    column::Int
+end
+Base.showerror(io::IO, err::FeastInnerSolveFailure) =
+    print(io, err.method, " did not converge for column ", err.column)
+
 """
     create_iterative_solver(A_op, B_op, solver_type=:gmres; kwargs...)
 
@@ -146,9 +153,7 @@ function create_iterative_solver(A_op::MatrixFreeOperator{T},
                 end
             end
 
-            if !converged
-                @warn "Linear solver did not converge for column $j"
-            end
+            converged || throw(FeastInnerSolveFailure(solver_type, j))
         end
     end
 

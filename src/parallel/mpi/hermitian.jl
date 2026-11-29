@@ -48,6 +48,8 @@ function _mpi_feast_complex_hermitian!(A::AbstractMatrix{Complex{T}},
     res_scale === nothing && return FeastResult{T,Complex{T}}(T[],zeros(Complex{T},N,0),0,T[],
         solver_choice == :direct ? Int(Feast_ERROR_LAPACK) : Int(Feast_ERROR_NO_CONVERGENCE),
         T(Inf),0)
+    eps_tol = feast_tolerance(fpm, T)
+    convergence_tol, _ = _feast_contour_residual_limits(eps_tol, res_scale, (Emin, Emax))
     BQ_loop = similar(Q_basis)
     Q_proj_local_buf = similar(Q_basis)
     # In-place solve buffer. Sparse factors are UMFPACK and always ComplexF64
@@ -114,8 +116,8 @@ function _mpi_feast_complex_hermitian!(A::AbstractMatrix{Complex{T}},
         if loop_idx >= _FEAST_SPURIOUS_MIN_LOOPS
             kept = rank == root ?
                 _feast_screen_spurious!(keep, Q_proj, Q_basis, res_vec, M_found,
-                                        feast_tolerance(fpm, T), lambda_vec, Zne_global,
-                                        Wne_global; offset=offset) : nothing
+                                        eps_tol, lambda_vec, Zne_global, Wne_global;
+                                        offset=offset, residual_scale=res_scale, interval=(Emin, Emax)) : nothing
             kept = MPI.bcast(kept, root, comm)
             if kept !== nothing
                 MPI.Bcast!(keep, root, comm)
@@ -206,7 +208,7 @@ function _mpi_feast_complex_hermitian!(A::AbstractMatrix{Complex{T}},
         end
         epsout_val = maximum(view(res_vec,1:M))
         M_found = M
-        converged,exhausted = MPI.bcast((epsout_val<=feast_tolerance(fpm,T),loop_idx==fpm[4]),root,comm)
+        converged,exhausted = MPI.bcast((epsout_val <= convergence_tol,loop_idx==fpm[4]),root,comm)
         if converged || exhausted
             info_code = _feast_exit_info(converged,M,M0,N)
             break

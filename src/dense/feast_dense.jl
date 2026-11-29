@@ -220,6 +220,18 @@ function feast_heev!(A::Matrix{Complex{T}},
                                           solver_restart=solver_restart, initial_subspace=initial_subspace)
 end
 
+# Cached factors own their shifted matrix. With caching disabled, each shift
+# can overwrite the same matrix after the preceding solve has finished.
+function _feast_dense_shifted_lu(A, B, z, scratch)
+    shifted = scratch === nothing ? similar(A) : scratch
+    if B === nothing
+        _feast_dense_shifted_identity_minus!(shifted, z, A)
+    else
+        @. shifted = z * B - A
+    end
+    return lu!(shifted)
+end
+
 function feast_gegv!(A::Matrix{Complex{T}}, B::Union{Matrix{Complex{T}},Nothing},
                      Emid::Complex{T}, r::T, M0::Int, fpm::Vector{Int};
                      solver::Symbol = :direct,
@@ -254,8 +266,6 @@ function feast_gegv!(A::Matrix{Complex{T}}, B::Union{Matrix{Complex{T}},Nothing}
     use_iterative && !FEAST_KRYLOV_AVAILABLE[] &&
         throw(ArgumentError("Krylov.jl is required for iterative dense FEAST solves. Run `using Krylov` to load the FeastKitKrylovExt extension."))
 
-    A_iter = use_iterative ? Matrix{Complex{T}}(A) : nothing
-    B_iter = use_iterative && !B_is_identity ? Matrix{Complex{T}}(B) : nothing
     tmpAx = use_iterative ? zeros(Complex{T}, N) : nothing
     tmpBx = use_iterative ? zeros(Complex{T}, N) : nothing
     current_shift = Ref(zero(Complex{T}))
@@ -278,14 +288,13 @@ function feast_gegv!(A::Matrix{Complex{T}}, B::Union{Matrix{Complex{T}},Nothing}
     
     # LU factorization workspace
     LU_factorization = Ref{LinearAlgebra.LU{Complex{T}, Matrix{Complex{T}}, Vector{Int}}}()
-    temp_matrix = Matrix{Complex{T}}(undef, N, N)
-    rhs_buffer = Matrix{Complex{T}}(undef, N, M0)
-    rhs_copy = Matrix{Complex{T}}(undef, N, M0)
+    rhs_buffer = B_is_identity || mixed_workspace !== nothing ? nothing : similar(workspace.workc)
     # Cache factorizations by contour point (fpm[50]) instead of hashing the
     # complex shift in a Dict. Sized lazily from fpm[51] once the kernel has
     # built the contour; the concrete element type keeps lookups inferrable.
     factor_cache = Vector{Union{Nothing, LinearAlgebra.LU{Complex{T}, Matrix{Complex{T}}, Vector{Int}}}}()
     store_factors = fpm[10] == 1
+    factor_scratch = use_direct && !store_factors && mixed_workspace === nothing ? similar(A) : nothing
 
     # Shifted matrix-vector product for the iterative solver. Defined once here
     # (not rebuilt inside the SOLVE branch each iteration) so the closure and the
@@ -294,10 +303,10 @@ function feast_gegv!(A::Matrix{Complex{T}}, B::Union{Matrix{Complex{T}},Nothing}
         if B_is_identity
             @. tmpBx = current_shift[] * x
         else
-            mul!(tmpBx, B_iter, x)
+            mul!(tmpBx, B, x)
             @. tmpBx = current_shift[] * tmpBx
         end
-        mul!(tmpAx, A_iter, x)
+        mul!(tmpAx, A, x)
         @. y = tmpBx - tmpAx
         return y
     end
@@ -356,12 +365,7 @@ function feast_gegv!(A::Matrix{Complex{T}}, B::Union{Matrix{Complex{T}},Nothing}
                     e = store_factors ? fpm[50] : 1
                     cached = (1 <= e <= length(factor_cache)) ? factor_cache[e] : nothing
                     if cached === nothing
-                        if B_is_identity
-                            _feast_dense_shifted_identity_minus!(temp_matrix, z, A)
-                        else
-                            @. temp_matrix = z * B - A
-                        end
-                        cached = lu(temp_matrix)
+                        cached = _feast_dense_shifted_lu(A, B, z, factor_scratch)
                         if 1 <= e <= length(factor_cache)
                             factor_cache[e] = cached
                         end
@@ -387,18 +391,19 @@ function feast_gegv!(A::Matrix{Complex{T}}, B::Union{Matrix{Complex{T}},Nothing}
                 end
                 continue
             end
-            # Solve linear systems: (Ze*B - A) * X = B * workspace.workc
-            rhs = view(rhs_buffer, :, 1:M0)
-            workc_block = view(workspace.workc, :, 1:M0)
-            if B_is_identity
-                copyto!(rhs, workc_block)
-            else
-                mul!(rhs, B, workc_block)
+            # Q0 and B*Q0 are constant for all contour nodes in this sweep.
+            active = grci_state.active
+            trial = view(grci_state.Q0, :, 1:active)
+            rhs = B_is_identity ? trial : view(rhs_buffer, :, 1:active)
+            workc_block = view(workspace.workc, :, 1:active)
+            if !B_is_identity && fpm[50] == 1
+                mul!(rhs, B, trial)
             end
 
             if use_direct
                 try
-                    copyto!(workc_block, rhs)
+                    # The kernel already copied Q0 to workc for a standard solve.
+                    B_is_identity || copyto!(workc_block, rhs)
                     ldiv!(LU_factorization[], workc_block)
                     store_factors || (factor_cache[1] = nothing)
                 catch e
@@ -407,21 +412,15 @@ function feast_gegv!(A::Matrix{Complex{T}}, B::Union{Matrix{Complex{T}},Nothing}
                     break
                 end
             else
-                copyto!(rhs_copy, rhs)
-                success = solve_dense_shifted!(workspace.workc[:, 1:M0], rhs_copy,
+                success = solve_dense_shifted!(workc_block, rhs,
                                                shifted_mul!, solver_choice, _feast_inner_tol(solver_tol == 0.0, tol_value, epsout[], loop[]),
                                                solver_maxiter, solver_restart; workspace=krylov_workspace,
-                                               trial=workspace.workc[:, 1:M0])
+                                               trial=trial)
                 if !success
                     # Fall back to direct solve if iterative solver failed
-                    if B_is_identity
-                        _feast_dense_shifted_identity_minus!(temp_matrix, current_shift[], A_iter)
-                    else
-                        @. temp_matrix = current_shift[] * B_iter - A_iter
-                    end
                     try
-                        LU_factorization[] = lu!(temp_matrix)
-                        copyto!(workc_block, rhs_copy)
+                        LU_factorization[] = _feast_dense_shifted_lu(A, B, current_shift[], nothing)
+                        copyto!(workc_block, rhs)
                         ldiv!(LU_factorization[], workc_block)
                     catch e
                         @debug "Dense FEAST step failed" exception=e
@@ -511,12 +510,7 @@ function _feast_polynomial_rci!(coeffs::Vector{Matrix{Complex{T}}}, d::Int,
     N = _check_polynomial_coeffs(coeffs, d)
     check_feast_grci_input(N, M0, Emid, r, fpm)
 
-    contour = feast_get_custom_contour(T, fpm)
-    if contour === nothing
-        contour = feast_gcontour(Emid, r, fpm)
-    end
-    Zne = Complex{T}.(contour.Zne)
-    Wne = Complex{T}.(contour.Wne)
+    Zne, Wne, boundary = _feast_poly_contour(Emid, r, fpm)
 
     work = zeros(Complex{T}, N, M0)
     workc = similar(work)
@@ -539,9 +533,9 @@ function _feast_polynomial_rci!(coeffs::Vector{Matrix{Complex{T}}}, d::Int,
     rci_state = FeastPolyRCIState{T}()
 
     while true
-        feast_grcipevx!(ijob, d, N, Ze, work, workc, Aq, Bq, fpm, epsout, loop,
-                        Emid, r, M0, lambda, q, mode, res, info, Zne, Wne;
-                        state=rci_state)
+        _feast_poly_grci!(ijob, d, N, Ze, work, workc, Aq, Bq, fpm, epsout, loop,
+                          Emid, r, M0, lambda, q, mode, res, info, Zne, Wne;
+                          boundary=boundary, state=rci_state)
 
         if ijob[] == Int(Feast_RCI_FACTORIZE)
             _evaluate_polynomial_matrix!(poly_matrix, coeffs, Ze[])
@@ -579,6 +573,31 @@ function _feast_polynomial_rci!(coeffs::Vector{Matrix{Complex{T}}}, d::Int,
         end
     end
 
+    if rci_state.unresolved && info[] == Int(Feast_ERROR_NO_CONVERGENCE)
+        # The assembled coefficients allow a companion solve when a moment
+        # direction cancelled. Preserve the probe-width limit and assess the
+        # returned vectors against the original polynomial.
+        result = _feast_companion_pep!(coeffs, d, Emid, r, M0, fpm)
+        for j in 1:result.M
+            x = view(result.q, :, j)
+            normalize!(x)
+            λ = result.lambda[j]
+            residual = view(workc, :, j)
+            _apply_polynomial!(residual, coeffs, λ, x, scratch_vec)
+            scale = _feast_poly_backward_scale(rci_state.coeff_norms, λ)
+            result.res[j] = scale > 0 && isfinite(scale) ? norm(residual) / scale : T(Inf)
+        end
+        worst = maximum(result.res; init=zero(T))
+        status = result.info
+        tolerance = feast_tolerance(fpm, T)
+        verified = count(x -> x <= tolerance, view(res, 1:mode[]))
+        if status == Int(Feast_SUCCESS) && (result.M <= verified || !(worst <= tolerance))
+            status = Int(Feast_ERROR_NO_CONVERGENCE)
+        end
+        return FeastGeneralResult{T}(result.lambda, result.q, result.M, result.res,
+                                     status, worst, loop[] + result.loop)
+    end
+
     # A polynomial eigenvalue problem searched over a complex contour has
     # complex eigenvalues -- a damped quadratic P(λ) = K + λC + λ²M puts the
     # oscillation frequency entirely in the imaginary part. Returning a
@@ -591,6 +610,11 @@ end
 # Polynomial eigenvalue problem support
 function feast_pep!(A::Vector{Matrix{Complex{T}}}, d::Int,
                     Emid::Complex{T}, r::T, M0::Int, fpm::Vector{Int}) where T<:Real
+    return _feast_companion_pep!(A, d, Emid, r, M0 * d, fpm)
+end
+
+function _feast_companion_pep!(A::Vector{Matrix{Complex{T}}}, d::Int,
+                               Emid::Complex{T}, r::T, width::Int, fpm::Vector{Int}) where T<:Real
     # Feast for polynomial eigenvalue problems
     # Solves: P(lambda)*q = 0 where P(lambda) = A[1] + lambda*A[2] + ... + lambda^d*A[d+1]
     
@@ -604,8 +628,7 @@ function feast_pep!(A::Vector{Matrix{Complex{T}}}, d::Int,
     # Balance first (see _feast_polynomial_balance): the companion pencil is
     # built for μ = λ/γ with coefficients δγ^(k-1) A[k], so neither the size
     # of the coefficients nor the units of λ affect the solve.
-    γ, δ = _feast_polynomial_balance([T(norm(Ak)) for Ak in A])
-    coeff_scale = [δ * γ^(k - 1) for k in 1:d+1]
+    γ, exponents = _feast_polynomial_balance([T(norm(Ak)) for Ak in A])
 
     # Linearize the polynomial eigenvalue problem
     # Convert to generalized eigenvalue problem of size d*N
@@ -631,7 +654,7 @@ function feast_pep!(A::Vector{Matrix{Complex{T}}}, d::Int,
 
     # Last row blocks: -A[1] through -A[d] (coefficients of λ^0 through λ^{d-1})
     for j in 1:d
-        A_lin[(d-1)*N+1:d*N, (j-1)*N+1:j*N] .= -coeff_scale[j] .* A[j]
+        A_lin[(d-1)*N+1:d*N, (j-1)*N+1:j*N] .= .-_feast_scale_complex.(A[j], exponents[j])
     end
 
     # Diagonal identity blocks in B_lin (first d-1 blocks)
@@ -640,12 +663,12 @@ function feast_pep!(A::Vector{Matrix{Complex{T}}}, d::Int,
     end
 
     # Last diagonal block: A[d+1] (coefficient of λ^d)
-    B_lin[(d-1)*N+1:d*N, (d-1)*N+1:d*N] .= coeff_scale[d+1] .* A[d+1]
+    B_lin[(d-1)*N+1:d*N, (d-1)*N+1:d*N] .= _feast_scale_complex.(A[d+1], exponents[d+1])
 
     # Solve the linearized problem for μ = λ/γ over the correspondingly scaled
     # search region.
     result = _feast_with_scaled_contour(fpm, T, γ) do inner
-        feast_gegv!(A_lin, B_lin, Emid / γ, r / γ, M0*d, inner)
+        feast_gegv!(A_lin, B_lin, Emid / γ, r / γ, width, inner)
     end
 
     # Extract original eigenvectors (first N components)
@@ -939,13 +962,11 @@ Hermitian/general dense paths.
     krylov_workspace = solver_choice === :gmres ? _feast_krylov_workspace(N, T, solver_restart) : nothing
 
     B_is_identity = B === nothing
-    B_matrix = B_is_identity ? Matrix{Complex{T}}(undef, 0, 0) : copy(B)
 
     Q_basis = zeros(Complex{T}, N, M0)
     _feast_seeded_subspace_complex!(Q_basis)
     shifted_solutions = similar(Q_basis)
-    rhs_buffer = similar(Q_basis)
-    rhs_copy = similar(rhs_buffer)
+    rhs_buffer = B_is_identity ? nothing : similar(Q_basis)
     Q_proj = zeros(Complex{T}, N, M0)
     AQ = Matrix{Complex{T}}(undef, N, M0)
     BQ = Matrix{Complex{T}}(undef, N, M0)
@@ -963,7 +984,6 @@ Hermitian/general dense paths.
     res_vec = zeros(T, M0)
     residual_vec = Vector{Complex{T}}(undef, N)
     Bq_vec = Vector{Complex{T}}(undef, N)
-    shifted_matrix = similar(A)
     current_shift = Ref(zero(Complex{T}))
     tmpAx = Vector{Complex{T}}(undef, N)
     tmpBx = Vector{Complex{T}}(undef, N)
@@ -972,7 +992,7 @@ Hermitian/general dense paths.
         if B_is_identity
             @. tmpBx = current_shift[] * x
         else
-            mul!(tmpBx, B_matrix, x)
+            mul!(tmpBx, B, x)
             @. tmpBx = current_shift[] * tmpBx
         end
         mul!(tmpAx, A, x)
@@ -985,7 +1005,7 @@ Hermitian/general dense paths.
     Zne = contour.Zne
     Wne = contour.Wne
     res_scale = _feast_residual_floor(
-        _feast_spectral_scale(A, B_is_identity ? nothing : B_matrix, Q_basis),
+        _feast_spectral_scale(A, B, Q_basis),
         _feast_residual_scale(Zne))
     keep = Vector{Bool}(undef, M0)
     empty_region = false
@@ -993,6 +1013,7 @@ Hermitian/general dense paths.
     # the whole solve; fpm[10] = 0 keeps a single slot and refactorizes, trading
     # time for the fpm[2] * N^2 complex words the full cache would otherwise hold.
     store_factors = fpm[10] == 1
+    factor_scratch = solver_is_direct && !store_factors ? similar(A) : nothing
     factor_cache = Vector{Union{Nothing, LinearAlgebra.LU{Complex{T}, Matrix{Complex{T}}, Vector{Int}}}}(undef,
                        store_factors ? length(Zne) : 1)
     fill!(factor_cache, nothing)
@@ -1010,37 +1031,27 @@ Hermitian/general dense paths.
         loop_count = loop_idx
         fill!(Q_proj, zero(Complex{T}))
 
+        basis_block = view(Q_basis, :, 1:active_dim)
+        rhs_block = B_is_identity ? basis_block : view(rhs_buffer, :, 1:active_dim)
+        B_is_identity || mul!(rhs_block, B, basis_block)
+        shifted_block = view(shifted_solutions, :, 1:active_dim)
+        qproj_block = view(Q_proj, :, 1:active_dim)
+
         solve_failed = false
         for e in eachindex(Zne)
             z = Zne[e]
             weight = Wne[e]
-            basis_block = view(Q_basis, :, 1:active_dim)
-            rhs_block = view(rhs_buffer, :, 1:active_dim)
-            rhs_copy_block = view(rhs_copy, :, 1:active_dim)
-            shifted_block = view(shifted_solutions, :, 1:active_dim)
-            qproj_block = view(Q_proj, :, 1:active_dim)
-
-            if B_is_identity
-                copyto!(rhs_block, basis_block)
-            else
-                mul!(rhs_block, B_matrix, basis_block)
-            end
 
             if solver_is_direct
                 try
                     slot = store_factors ? e : 1
                     factor = factor_cache[slot]
                     if factor === nothing
-                        if B_is_identity
-                            _feast_dense_shifted_identity_minus!(shifted_matrix, z, A)
-                        else
-                            @. shifted_matrix = z * B_matrix - A
-                        end
-                        factor = lu(shifted_matrix)
+                        factor = _feast_dense_shifted_lu(A, B, z, factor_scratch)
                         factor_cache[slot] = factor
                     end
-                    copyto!(rhs_copy_block, rhs_block)
-                    ldiv!(shifted_block, factor, rhs_copy_block)
+                    copyto!(shifted_block, rhs_block)
+                    ldiv!(factor, shifted_block)
                     store_factors || (factor_cache[1] = nothing)
                 catch err
                     info_code = Int(Feast_ERROR_LAPACK)
@@ -1049,9 +1060,8 @@ Hermitian/general dense paths.
                     break
                 end
             else
-                copyto!(rhs_copy_block, rhs_block)
                 current_shift[] = z
-                success = solve_dense_shifted!(shifted_block, rhs_copy_block,
+                success = solve_dense_shifted!(shifted_block, rhs_block,
                                                shifted_mul!, solver_choice,
                                                _feast_inner_tol(solver_tol == 0.0, tol_value, epsout_val, loop_idx), solver_maxiter,
                                                solver_restart; workspace=krylov_workspace,
@@ -1112,7 +1122,7 @@ Hermitian/general dense paths.
             if B_is_identity
                 copyto!(bq_work, q_rank)
             else
-                mul!(bq_work, B_matrix, q_rank)
+                mul!(bq_work, B, q_rank)
             end
             mul!(Ared_rank, transpose(q_rank), aq_work)
             mul!(Bred_rank, transpose(q_rank), bq_work)
@@ -1136,7 +1146,7 @@ Hermitian/general dense paths.
                 center, radius = _feast_contour_extent(Zne)
                 nearest_residual(i) = _feast_pair_residual(
                     (y, x) -> mul!(y, A, x),
-                    (y, x) -> B_is_identity ? copyto!(y, x) : mul!(y, B_matrix, x),
+                    (y, x) -> B_is_identity ? copyto!(y, x) : mul!(y, B, x),
                     view(shifted_solutions, :, i), lambda_vec[i], res_scale)
                 empty, empty_dist = _feast_region_looks_empty(
                     view(lambda_vec, 1:rank), center, radius, Zne, Wne, false, empty_dist;
@@ -1175,7 +1185,7 @@ Hermitian/general dense paths.
                 if B_is_identity
                     @. residual_vec = residual_vec - lambda_vec[j] * q_col
                 else
-                    mul!(Bq_vec, B_matrix, q_col)
+                    mul!(Bq_vec, B, q_col)
                     @. residual_vec = residual_vec - lambda_vec[j] * Bq_vec
                 end
                 res_val = _feast_scaled_residual(residual_vec, B_is_identity ? q_col : Bq_vec, lambda_vec[j], res_scale)

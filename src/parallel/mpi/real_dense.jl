@@ -64,6 +64,7 @@ function mpi_feast_sygv!(A::AbstractMatrix{T}, B::AbstractMatrix{T},
                                     _feast_residual_scale(Emin, Emax), root, comm)
     res_scale === nothing && return FeastResult{T,T}(T[],zeros(T,N,0),0,T[],
         Int(Feast_ERROR_LAPACK),T(Inf),0)
+    convergence_tol, _ = _feast_contour_residual_limits(eps_tolerance, res_scale, (Emin, Emax))
 
     # Scratch reused across loops. The reduced Rayleigh-Ritz problem mirrors the
     # serial kernel (pivoted-QR rank compression + symmetric-definite RR),
@@ -141,7 +142,8 @@ function mpi_feast_sygv!(A::AbstractMatrix{T}, B::AbstractMatrix{T},
             kept = rank == root ?
                 _feast_screen_spurious!(keep, qf, qblk, res,
                                         M_found, eps_tolerance, lambda, Zne_global,
-                                        Wne_global; half=true, offset=offset) : nothing
+                                        Wne_global; half=true, offset=offset,
+                                        residual_scale=res_scale, interval=(Emin, Emax)) : nothing
             kept = MPI.bcast(kept, root, comm)
             if kept !== nothing
                 MPI.Bcast!(keep, root, comm)
@@ -220,7 +222,7 @@ function mpi_feast_sygv!(A::AbstractMatrix{T}, B::AbstractMatrix{T},
             break
         end
         # Every rank uses the root's Ritz basis and termination decision.
-        rank_r,M,epsout,converged = MPI.bcast((rank_r,M,epsout,epsout<=eps_tolerance),root,comm)
+        rank_r,M,epsout,converged = MPI.bcast((rank_r,M,epsout,epsout <= convergence_tol),root,comm)
         if M == 0
             # No Ritz value in the interval. It is empty only once the subspace
             # has settled outside it (see _feast_region_looks_empty); the root

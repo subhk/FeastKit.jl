@@ -51,6 +51,35 @@ end
         y = zeros(n)
         mul!(y, op2, x)
         @test y ≈ A_data * x
+        @test mul!(y, transpose(op2), x) ≈ A_data * x
+        @test mul!(y, op2', x) ≈ A_data * x
+
+        rectangular = ComplexF64[1 im; 2 3; im 2]
+        op3 = LinearOperator{ComplexF64}(DenseTestMul(rectangular), size(rectangular);
+                                         At_mul! = DenseTestMul(transpose(rectangular)),
+                                         Ac_mul! = DenseTestMul(adjoint(rectangular)))
+        for (transformed, expected) in ((transpose(op3), transpose(rectangular)),
+                                        (op3', rectangular'))
+            @test size(transformed) == (2, 3)
+            input = ComplexF64[1, -im, 3]
+            @test mul!(zeros(ComplexF64, 2), transformed, input) ≈ expected * input
+        end
+    end
+
+    @testset "Failed Krylov solves stop the contour sweep" begin
+        values = collect(1.0:30.0)
+        product! = (y, x) -> (y .= values .* x)
+        real_op = LinearOperator{Float64}(product!, (30, 30); issymmetric=true)
+        complex_op = LinearOperator{ComplexF64}(product!, (30, 30))
+        for method in (:gmres, :bicgstab)
+            options = (; M0=4, solver=method, solver_opts=(maxiter=1,))
+            for result in (feast(real_op, (0.5, 2.5); options...),
+                           feast_general(complex_op, 1.5+0im, 1.0; options...))
+                @test result.info == Int(Feast_ERROR_NO_CONVERGENCE)
+                @test result.M == 0
+                @test isempty(result.values)
+            end
+        end
     end
 
     @testset "Small Symmetric Problem" begin

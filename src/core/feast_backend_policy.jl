@@ -162,9 +162,14 @@ function _feast_backend_or_serial(backend, message, allow_fallback)
     return :serial
 end
 
-function _feast_solver_backend(backend, solver_options, A, allow_fallback; general::Bool=false)
+function _feast_backend_control_issue(backend, solver_options, A, params, initial;
+                                      general::Bool=false)
     issue = _feast_backend_solver_issue(backend, solver_options.solver, A; general=general)
-    return _feast_backend_or_serial(backend, issue, allow_fallback)
+    issue === nothing || return issue
+    backend === :serial && return nothing
+    params[42] == 1 && return "mixed_precision currently requires backend=:serial"
+    initial === nothing || return "initial_subspace currently requires backend=:serial"
+    return nothing
 end
 
 function _feast_compatible_backend(backend, A, B, allow_fallback; kwargs...)

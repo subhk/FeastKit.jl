@@ -33,12 +33,15 @@ function feast_ellipse(center::Number, a::Real, b::Real;
         throw(ArgumentError("Contour geometry must be finite"))
     a > 0 && b > 0 || throw(ArgumentError("Semiaxes must be positive"))
     T = float(promote_type(typeof(real(center)), typeof(a), typeof(b), typeof(rotation)))
-    c, aa, bb = Complex{T}(center), T(a), T(b)
-    rot = cis(T(rotation))
+    # Keep consecutive boundary angles distinct before rounding the vertices
+    # to the requested storage type (a Float16 cannot represent every index).
+    R = promote_type(T, Float32)
+    c, aa, bb = Complex{R}(center), R(a), R(b)
+    rot = cis(R(rotation))
     nodes = Vector{Complex{T}}(undef, n)
     weights = similar(nodes)
     for j in 1:n
-        θ = 2T(π) * (T(j) - T(0.5)) / n
+        θ = 2R(π) * ((R(j) - R(0.5)) / n)
         nodes[j] = c + rot * complex(aa * cos(θ), bb * sin(θ))
         weights[j] = rot * complex(bb * cos(θ), aa * sin(θ)) / n
     end
@@ -49,7 +52,7 @@ function feast_ellipse(center::Number, a::Real, b::Real;
     m = max(n, _FEAST_SHAPE_BOUNDARY_POINTS)
     boundary = Vector{Complex{T}}(undef, m)
     for j in 1:m
-        θ = 2T(π) * (T(j) - T(0.5)) / m
+        θ = 2R(π) * ((R(j) - R(0.5)) / m)
         boundary[j] = c + rot * complex(aa * cos(θ), bb * sin(θ))
     end
     return FeastContour{T}(nodes, weights, boundary)

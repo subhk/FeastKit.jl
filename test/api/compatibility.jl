@@ -208,4 +208,20 @@ end
         @test feast_estimate_count(A,(0.5,2.5); B=Diagonal(ones(3)),fpm=f) ≈ reference atol=1e-10
         @test feast_estimate_count(sparse(A),(0.5,2.5); B=Diagonal(ones(Float32,3)),fpm=f) ≈ reference atol=1e-10
     end
+
+    @testset "Count estimates respect contour coverage and probe precision" begin
+        A = Diagonal([0.0, 2.0, 4.0])
+        half = feast_contour(-1.0, 1.0, feastinit().fpm)
+        full = FeastKit._feast_complete_hermitian_contour(half)
+        for contour in (half, full, feast_circle(0.0, 1.0))
+            params = feastinit().fpm
+            estimate = FeastKit.with_custom_contour(params, contour) do
+                feast_estimate_count(A, (-1.0, 1.0); fpm=params)
+            end
+            @test estimate ≈ 1 atol=1e-3
+        end
+        D = Diagonal(ones(Float16, 1024))
+        @test feast_estimate_count(D, (Float16(0), Float16(2)); nprobe=8) ≈ 1024 rtol=1e-2
+        @test feast_estimate_count(D, ComplexF16(1), Float16(1); nprobe=8) ≈ 1024 rtol=1e-2
+    end
 end

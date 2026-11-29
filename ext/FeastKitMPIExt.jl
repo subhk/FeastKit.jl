@@ -42,7 +42,7 @@ import FeastKit: MPIFeastState, FeastResult, FeastGeneralResult,
                  mpi_available, feast, feast_parallel_info
 
 # Entry points this extension implements.
-import FeastKit: _mpi_initialized, _mpi_world_comm, _mpi_comm_rank, _mpi_comm_size,
+import FeastKit: _mpi_initialized, _mpi_world_comm, _mpi_comm_rank, _mpi_comm_size, _mpi_auto_sizing,
                  mpi_feast, mpi_feast_general, feast_hybrid,
                  mpi_feast_sygv!, mpi_feast_scsrgv!,
                  mpi_feast_heev!, mpi_feast_hegv!, mpi_feast_geev!, mpi_feast_gegv!,

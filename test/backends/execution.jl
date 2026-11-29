@@ -114,11 +114,23 @@ end
         # high-level backend routing, and precision-prefixed aliases together.
         @eval using MPI
         @eval using Krylov
-        MPI.Init()
         comm = MPI.COMM_WORLD
+        # Explicit dense MPI solves support first-use initialization, including
+        # when sizing the subspace requires a collective before the solve.
+        startup = feast(Matrix(Diagonal([1., 2., 3.])), (0.5, 1.5);
+                        backend=:mpi, comm, subspace_size=:auto)
+        @test startup.converged && startup.values ≈ [1.0]
         rank = MPI.Comm_rank(comm)
         nranks = MPI.Comm_size(comm)
         @test nranks > 1
+
+        @testset "Narrow translated MPI interval" for storage in (Matrix, sparse), T in (Float64, ComplexF64)
+            shift = 1e13
+            A = storage(Diagonal(T.(shift .+ [0.25, 1.125, 1.25, -1.25])))
+            result = feast(A, (shift-1, shift+1); M0=3, backend=:mpi, comm=comm)
+            @test result.converged
+            @test only(result.values) - shift ≈ 0.25 atol=8eps(shift)
+        end
 
         @testset "MPI saturation $T $storage M0=$m" for T in (Float64, ComplexF64), storage in (Matrix, sparse), m in (1,3)
             A_sat = storage(Matrix{T}(I,3,3))

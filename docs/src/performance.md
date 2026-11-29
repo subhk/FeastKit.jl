@@ -30,7 +30,11 @@ These are individual-array sizes, not total solver-memory estimates.
 it does not include all matrices, factorization caches, backend copies, or
 iterative-solver storage.
 
-`fpm[10]=1` retains direct factorizations between sweeps. `fpm[10]=0` recomputes
+`fpm[10]=1` retains direct factorizations between sweeps. For a dense complex
+Hermitian pencil in single or double precision, the serial direct solver can
+use one LU factorization for a conjugate pair of shifts. The default interval
+contour has this pairing, which halves the number of cached factors. Mixed
+precision uses its own factorization cache. `fpm[10]=0` recomputes
 shifts and can reduce retained factor storage on supported drivers. Matrix-free
 methods still allocate CPU workspaces. Reducing `M0` is safe only when there
 is enough room for every enclosed eigenvalue, including multiplicity.

@@ -894,30 +894,33 @@ function _feast_banded_spectral_scale(R::AbstractMatrix, applyA!, applyB!)
 end
 
 """
-    _feast_polynomial_balance(norms) -> (γ, δ)
+    _feast_polynomial_balance(norms) -> (γ, exponents)
 
-Balance a polynomial eigenproblem `Σ λ^i A_i` before linearizing it, from the
-coefficient sizes `norms[i+1] = ‖A_i‖`: solve for `μ = λ/γ` with coefficients
-`δ γ^i A_i`, where `γ = (‖A_0‖/‖A_d‖)^(1/d)` balances the extreme coefficients and
-`δ` makes the largest scaled coefficient 1 (the parameter scaling of Fan, Lin
-and Van Dooren, generalized by Betcke). Rescaling every coefficient, or
-measuring `λ` in other units, yields the same balanced problem, so the
-companion solve and its convergence test do not depend on either.
+Balance the polynomial in μ = λ/γ. Choose a power of two γ that brings the
+constant and leading coefficient to comparable sizes, then scale every
+coefficient by a common power of two so the largest has norm in [1, 2).
+Coefficient i is multiplied by 2^exponents[i] using `ldexp`: the multiplier
+itself can overflow even when the balanced coefficient is representable.
 """
-function _feast_polynomial_balance(norms::AbstractVector{T}) where T<:Real
+function _feast_polynomial_balance(norms::AbstractVector{T}) where T<:AbstractFloat
+    all(isfinite, norms) || throw(ArgumentError("Polynomial coefficient norms must be finite"))
     d = length(norms) - 1
-    γ = d >= 1 && norms[1] > zero(T) && norms[end] > zero(T) ?
-        (norms[1] / norms[end])^(one(T) / d) : one(T)
-    (isfinite(γ) && γ > zero(T)) || (γ = one(T))
-    largest = zero(T)
-    p = one(T)
-    for c in norms
-        largest = max(largest, p * c)
-        p *= γ
+    shift = 0
+    if d >= 1 && first(norms) > 0 && last(norms) > 0
+        shift = round(Int, (log2(first(norms)) - log2(last(norms))) / d)
+        shift = clamp(shift, exponent(nextfloat(zero(T))), exponent(floatmax(T)))
     end
-    δ = largest > zero(T) && isfinite(largest) ? inv(largest) : one(T)
-    return γ, δ
+    exponents = [k * shift for k in 0:d]
+    nonzero = findall(!iszero, norms)
+    if !isempty(nonzero)
+        largest = maximum(i -> exponent(norms[i]) + exponents[i], nonzero)
+        exponents .-= largest
+    end
+    return ldexp(one(T), shift), exponents
 end
+
+@inline _feast_scale_complex(z::Complex, exponent::Int) =
+    complex(ldexp(real(z), exponent), ldexp(imag(z), exponent))
 
 # Run `f(fpm_inner)` on a copy of `fpm` whose registered custom contour, if any,
 # is rescaled for the balanced variable μ = λ/γ; `f` sees the scaled region.
@@ -1054,12 +1057,24 @@ end
 # near-convergence window cover the whole contour. Both limits remain in
 # spectral-relative units, with an allowance for cancellation in A*x - λ*B*x.
 function _feast_contour_residual_limits(tol::Real, residual_scale, Zne::AbstractVector)
+    residual_scale === nothing && return tol, sqrt(tol)
+    return _feast_contour_residual_limits(tol, residual_scale, _feast_contour_extent(Zne)...)
+end
+
+function _feast_contour_residual_limits(tol::Real, residual_scale, interval::Tuple{Real,Real})
+    lo, hi = interval
+    return _feast_contour_residual_limits(tol, residual_scale, lo/2 + hi/2, hi/2 - lo/2)
+end
+
+function _feast_contour_residual_limits(tol::Real, residual_scale, center, radius)
     near_tol = sqrt(tol)
-    residual_scale === nothing && return tol, near_tol
-    center, radius = _feast_contour_extent(Zne)
     if zero(radius) < radius < near_tol * abs(center)
         scale = max(residual_scale, abs(center) + radius)
-        local_limit = max(near_tol * (radius / scale), 8eps(typeof(radius)))
+        # A rounding allowance larger than the search region would let a
+        # mixture of exterior eigenvectors pass as an interior eigenpair.
+        relative_radius = radius / scale
+        roundoff = min(8eps(typeof(radius)), relative_radius / 32)
+        local_limit = max(near_tol * relative_radius, roundoff)
         return min(tol, local_limit), min(near_tol, local_limit)
     end
     return tol, near_tol
@@ -1106,7 +1121,7 @@ function _feast_screen_spurious!(keep::AbstractVector{Bool}, Y::AbstractMatrix,
                                  Zne::AbstractVector, Wne::AbstractVector;
                                  half::Bool = false, filter_rank::Bool = false,
                                  residual_scale = nothing, boundary = nothing,
-                                 offset::Real = 0)
+                                 interval = nothing, offset::Real = 0)
     M > 0 || return nothing
     nconverged = 0
     all_weak = true
@@ -1120,13 +1135,10 @@ function _feast_screen_spurious!(keep::AbstractVector{Bool}, Y::AbstractMatrix,
     # responds like the region, not like the node. So the response a pair is
     # held to is at most the region's floor. (On the half contour the Ritz
     # values are real, where the filter has no such peaks.)
-    ρfloor = half ? oftype(ρmin, Inf) :
-        boundary === nothing ?
-            oftype(ρmin, _FEAST_INREGION_RESPONSE *
-                         _feast_filter_response(first(_feast_contour_extent(Zne)), Zne, Wne,
-                                                false; offset=offset)) :
-            oftype(ρmin, _feast_filter_floor(boundary, Zne, Wne, false; offset=offset))
-    tol, near_tol = _feast_contour_residual_limits(tol, residual_scale, Zne)
+    ρfloor = ρmin
+    floor_known = half
+    region = interval === nothing ? Zne : interval
+    tol, near_tol = _feast_contour_residual_limits(tol, residual_scale, region)
     edge = boundary === nothing ? Zne : boundary
     @inbounds for j in 1:M
         ρ = _feast_filter_response(lambda[j], Zne, Wne, half; offset=offset)
@@ -1152,14 +1164,34 @@ function _feast_screen_spurious!(keep::AbstractVector{Bool}, Y::AbstractMatrix,
         # the region's boundary (see `_feast_region_boundary`).
         if residual_scale !== nothing
             absres = res[j] * max(abs(lambda[j]), residual_scale)
-            absres < _feast_polygon_distance(lambda[j], edge) && return nothing
+            distance = interval === nothing ? _feast_polygon_distance(lambda[j], edge) :
+                       min(lambda[j] - first(interval), last(interval) - lambda[j])
+            absres < distance && return nothing
         end
+        all_weak || continue
         xnorm = norm(view(X, :, j))
         ynorm = norm(view(Y, :, j))
-        (xnorm > zero(xnorm) && ynorm < _FEAST_SPURIOUS_RESPONSE * min(ρ, ρfloor) * xnorm) ||
-            (all_weak = false)
+        all_weak = xnorm > zero(xnorm) &&
+                   ynorm < _FEAST_SPURIOUS_RESPONSE * min(ρ, ρfloor) * xnorm
+        if all_weak && !floor_known
+            # The floor can only lower the threshold. Sample the boundary
+            # only if a pair could actually be discarded by this test.
+            ρfloor = if boundary === nothing
+                center, _ = _feast_contour_extent(Zne)
+                oftype(ρmin, _FEAST_INREGION_RESPONSE *
+                             _feast_filter_response(center, Zne, Wne, false; offset=offset))
+            else
+                oftype(ρmin, _feast_filter_floor(boundary, Zne, Wne, false; offset=offset))
+            end
+            floor_known = true
+            all_weak = ynorm < _FEAST_SPURIOUS_RESPONSE * min(ρ, ρfloor) * xnorm
+        end
     end
     nconverged == M && return nothing
+    if nconverged == 0 && interval !== nothing
+        lo, hi = interval
+        hi/2 - lo/2 <= 8eps(abs(lo/2 + hi/2)) && return nothing
+    end
     all_weak && return nconverged
     # A pair with a strong response is either still converging or, for a
     # non-normal pencil, an oblique mixture that reuses a converged direction.
@@ -1232,6 +1264,12 @@ function _feast_region_looks_empty(ritz::AbstractVector, center::Number, radius:
         d < dist && ((dist, inear) = (d, i))
     end
     isfinite(dist) || return true, -one(RT)
+    # An exterior Ritz value within rounding distance of the interval is
+    # inconclusive even when repeated projection rounds to the same value.
+    rounding = 8eps(RT(abs(center)))
+    if real_spectrum && radius <= rounding && dist <= radius + rounding
+        return false, dist
+    end
     ρcenter = _feast_filter_response(center, Zne, Wne, half; offset=offset)
     # `filtered_ratio` is ‖ρ(B⁻¹A) X‖ / ‖X‖ for the sweep's input X, passed once
     # X has itself been filtered: any in-region content then dominates X and

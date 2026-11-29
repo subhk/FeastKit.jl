@@ -84,6 +84,9 @@ loaded the unqualified name becomes ambiguous, and `FeastLinearOperator`
 """
 const FeastLinearOperator = LinearOperator
 
+Base.transpose(op::LinearOperator) = Transpose(op)
+Base.adjoint(op::LinearOperator) = Adjoint(op)
+
 # Interface functions
 Base.size(op::MatrixFreeOperator) = op.size
 Base.size(op::MatrixFreeOperator, dim::Int) = op.size[dim]

@@ -10,8 +10,9 @@ julia --project=docs --threads=2 benchmark/solver_performance.jl
 ```
 
 The script fixes BLAS to one thread, warms up each case, and reports the median
-of three solves with a GC between samples. It checks convergence, the known
-complete eigenvalue count, eigenvalues, and explicitly recomputed residuals.
+of three solves (seven for the final four cases) with a GC between samples. It
+checks convergence, the known eigenvalue count and spectrum, and explicitly
+recomputed residuals.
 Allocated bytes are cumulative allocations, not peak resident memory.
 
 The first five cases compare the default iterative paths and a direct-solver
@@ -19,7 +20,7 @@ control. GMRES uses `restart=N, maxiter=2N` so both versions can converge at the
 same requested accuracy. These small structured fixtures are reproducible
 regression benchmarks, not predictions for large application matrices.
 
-The remaining cases compare dense direct and mixed precision, a cold and
+The next five cases compare dense direct and mixed precision, a cold and
 seeded related solve, and automatic sizing including its estimator cost.
 The cost of the previous solve that supplied the seed is excluded from the
 warm row. A warm start can require an additional completeness sweep.
@@ -27,6 +28,27 @@ warm row. A warm start can require an additional completeness sweep.
 For comparison against a checkout without the new public controls, set
 `ENV["FEAST_BENCH_CONTROLS"]="false"` before including the script. Use the same
 Julia version, dependencies, hardware, and thread settings for both runs.
+
+## Serial contour sweeps (2026-11-28)
+
+The final four cases use direct solves. Timings below compare the working
+tree with the preceding correctness fixes against the same tree with the sweep
+optimizations. Runs used Julia 1.13.4 on macOS ARM64, two Julia threads, one
+BLAS thread and `backend=:serial`. Matrix construction and compilation were
+outside the timed region.
+
+| Problem | Size | Before (ms) | After (ms) | Allocated MB, before → after | Eigenvalues | Refinements |
+|:--|--:|--:|--:|:--|--:|--:|
+| Dense generalized Hermitian | 384 | 105.37 | 72.76 | 40.87 → 21.97 | 14 | 1 |
+| Dense generalized non-Hermitian | 384 | 122.35 | 90.24 | 25.91 → 23.35 | 14 | 4 |
+| Sparse generalized non-Hermitian | 750 | 33.41 | 30.52 | 27.85 → 27.85 | 8 | 1 |
+| Custom circle with eigenvalues close to its boundary | 10 | 48.76 | 3.25 | 4.95 → 4.94 | 2 | 27 |
+
+Both versions returned the expected spectra with the same refinement counts.
+The largest explicitly recomputed residual was `6.0e-12`. On the small
+custom-circle case, sampling the filter response around a 4,096-vertex
+boundary dominated the baseline. The solver now does that work only when
+the result can change which eigenpairs it accepts.
 
 ## Local results (2026-09-22)
 

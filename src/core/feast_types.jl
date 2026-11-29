@@ -305,6 +305,7 @@ mutable struct FeastPolyRCIState{T<:Real}
     ritz::Vector{Complex{T}}    # Ritz values of the columns being corrected
     ncols::Int                  # Ritz pairs carried by the sweep / residual request
     inside::Int                 # how many of them lie inside the contour
+    unresolved::Bool            # higher moments contain directions missing from S0
     # The first sweep's moments Σ_e w_e μ_e^i P(z_e)⁻¹ X for i = 0:d-1, projected on
     # the probe, and the sums of their terms' sizes: they all cancel only when
     # the contour encloses no eigenvalue.
@@ -316,7 +317,7 @@ mutable struct FeastPolyRCIState{T<:Real}
         empty = Matrix{Complex{T}}(undef, 0, 0)
         new{T}(false, copy(empty), copy(empty), copy(empty), 0, Complex{T}[],
                T[], Complex{T}[], copy(empty), 0, 0, one(T),
-               false, Complex{T}[], 0, 0, copy(empty), T[], Complex{T}[])
+               false, Complex{T}[], 0, 0, false, copy(empty), T[], Complex{T}[])
     end
 end
 

@@ -1,5 +1,43 @@
 using Test, FeastKit, LinearAlgebra
 
+@testset "Temporary contours preserve other registrations" begin
+    fpm = feastinit().fpm
+    outer = feast_circle(2.0, 0.5; n=16)
+    inner = feast_circle(4.0, 0.5; n=16)
+    A = Diagonal(ComplexF64[0, 2, 4])
+    nregistered = length(FeastKit.FEAST_CUSTOM_CONTOURS)
+    FeastKit.with_custom_contour(fpm, outer) do
+        params = copy(fpm)
+        original = fpm[29]
+        FeastKit.with_custom_contour(params, inner) do
+            for (p, value) in ((fpm, 2), (params, 4))
+                result = feast_general(A, 0.0 + 0im, 0.5; fpm=copy(p))
+                @test result.converged
+                @test result.values ≈ [value]
+            end
+        end
+        @test params[29] == original
+        invalid = FeastKit.FeastContour{Float64}(ComplexF64[], ComplexF64[])
+        @test_throws ArgumentError FeastKit.with_custom_contour(() -> nothing, params, invalid)
+        @test params[29] == original
+        @test FeastKit.feast_get_custom_contour(params).Zne == outer.Zne
+    end
+    @test length(FeastKit.FEAST_CUSTOM_CONTOURS) == nregistered
+end
+
+@testset "Float16 shape membership" begin
+    A = Matrix(Diagonal(ComplexF16[0, 2, 3]))
+    for c in (feast_circle(ComplexF16(0), Float16(1)),
+              feast_ellipse(ComplexF16(0), Float16(1), Float16(0.5)))
+        @test FeastKit._feast_inside_custom_contour(ComplexF16(0), c)
+        @test !FeastKit._feast_inside_custom_contour(ComplexF16(1.01), c)
+        r = feast(A, c; subspace_size=3)
+        @test r.converged
+        @test length(r.values) == 1
+        @test only(r.values) ≈ 0 atol=eps(Float16)
+    end
+end
+
 @testset "Standard contour shapes" begin
     for name in (:feast_circle, :feast_ellipse, :feast_rectangle)
         @test isdefined(FeastKit, name)

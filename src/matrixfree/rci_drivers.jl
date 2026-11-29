@@ -41,6 +41,15 @@ function _feast_warm_start_finish!(Y::AbstractMatrix, α::AbstractVector, X::Abs
     return Y
 end
 
+function _feast_matfree_failure_info(err, backtrace)
+    if err isa FeastInnerSolveFailure
+        @debug "Matrix-free shifted solve did not converge" exception=err
+        return Int(Feast_ERROR_NO_CONVERGENCE)
+    end
+    @warn "Matrix-free linear solver callback failed" exception=(err, backtrace)
+    return Int(Feast_ERROR_LAPACK)
+end
+
 """
     feast_matfree_srci!(A_op, B_op, interval, M0; kwargs...)
 
@@ -175,10 +184,9 @@ function feast_matfree_srci!(A_op::MatrixFreeOperator{T},
                 end
             catch err
                 err isa InterruptException && rethrow()
-                # Report what failed: an error in a user callback is otherwise
-                # indistinguishable from a singular shifted system.
-                @warn "Matrix-free linear solver callback failed" exception=(err, catch_backtrace())
-                info[] = Int(Feast_ERROR_LAPACK)
+                info[] = _feast_matfree_failure_info(err, catch_backtrace())
+                mode[] = 0
+                epsout[] = T(Inf)
                 break
             end
 
@@ -332,12 +340,11 @@ function feast_matfree_grci!(A_op::MatrixFreeOperator{Complex{T}},
                 else
                     linear_solver(workc, Ze[], rhs)
                 end
-            catch e
-                e isa InterruptException && rethrow()
-                # Report what failed: an error in a user callback is otherwise
-                # indistinguishable from a singular shifted system.
-                @warn "Matrix-free linear solver callback failed" exception=(e, catch_backtrace())
-                info[] = Int(Feast_ERROR_LAPACK)
+            catch err
+                err isa InterruptException && rethrow()
+                info[] = _feast_matfree_failure_info(err, catch_backtrace())
+                mode[] = 0
+                epsout[] = T(Inf)
                 break
             end
 

@@ -5,6 +5,26 @@
 using LinearAlgebra
 using SparseArrays
 
+# Run the count estimator only where the authoritative contour is registered.
+# A failed factorization on root must reach the other ranks before any of them
+# enter the eigensolver's collectives.
+function _mpi_auto_sizing(initial_sizing, comm)
+    # The real dense MPI entry point also initializes MPI on first use.
+    MPI.Initialized() || MPI.Init()
+    comm === nothing && (comm = MPI.COMM_WORLD)
+    sizing = nothing
+    if MPI.Comm_rank(comm) == 0
+        sizing = try
+            initial_sizing()
+        catch err
+            sprint(showerror, err)
+        end
+    end
+    sizing = MPI.bcast(sizing, 0, comm)
+    sizing isa String && throw(ArgumentError("MPI subspace sizing failed: $sizing"))
+    return sizing
+end
+
 # The root owns contour configuration, including the process-local registry.
 # Broadcast geometry explicitly; registry IDs are not meaningful on other ranks.
 function _mpi_contour(::Type{T}, fpm, center, radius, root, comm; general=false) where T

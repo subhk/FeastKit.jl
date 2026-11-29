@@ -4,6 +4,12 @@ using Test, FeastKit, LinearAlgebra, SparseArrays, Krylov
     N = 24
     base = Matrix(Diagonal(collect(1.0:N)))
     seed = Matrix{Float64}(I, N, N)[:, 2:4]
+    # The recursive solve promotes integer matrices to Float64 before checking
+    # mixed precision eligibility. Sizing must allow that promotion to happen.
+    promoted = feast(Matrix(Diagonal([1, 3, 5, 7])), (2, 6);
+                     subspace_size=:auto, mixed_precision=true)
+    @test promoted.converged
+    @test promoted.values ≈ [3, 5]
     for T in (Float64, ComplexF64), storage in (Matrix, sparse), general in (false, true)
         A, B = storage(T.(base)), storage(Matrix{T}(I, N, N))
         original_seed = T.(seed)

@@ -290,3 +290,25 @@ end
         @test generalized_alloc < 30_000_000
     end
 end
+
+@testset "Banded pencil element type promotion" begin
+    for T in (Float16, ComplexF16)
+        A = T[1 2]
+        for B in (nothing, ones(T, 1, 2))
+            result = feast_banded(A, 0, (Float16(0), Float16(3)); B=B)
+            @test result.converged
+            @test result.values ≈ [1, 2] atol=4eps(Float16)
+            @test eltype(result.vectors) === T
+        end
+    end
+    for T in (Float64, ComplexF64), interval in ((0.0, 3.0), (0, 3))
+        result = feast_banded(T[1 4], 0, interval; B=Float32[1 2])
+        @test result.converged
+        @test result.values ≈ [1, 2]
+    end
+    for driver in (feast_gbev!, feast_sbev_complex!)
+        result = driver(ComplexF16[1 2], 0, ComplexF16(1), Float16(0.5), 2, feastinit().fpm)
+        @test result.converged
+        @test only(result.values) ≈ 1 atol=4eps(Float16)
+    end
+end

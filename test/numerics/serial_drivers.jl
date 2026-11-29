@@ -66,7 +66,7 @@ using Test, FeastKit, LinearAlgebra, SparseArrays, Logging
         end
     end
 
-    @testset "Dense general no-storage policy refactorizes across sweeps" begin
+    @testset "Dense general uncached sweeps reuse one LU buffer" begin
         n = 30
         A = Matrix(Diagonal(ComplexF64.(1:n)))
         function solve(cache)
@@ -81,8 +81,8 @@ using Test, FeastKit, LinearAlgebra, SparseArrays, Logging
         @test uncached.lambda ≈ cached.lambda
         cached_bytes = @allocated solve(1)
         uncached_bytes = @allocated solve(0)
-        # Discarding factors requires fresh LU storage on later sweeps, unlike
-        # retaining one LU per node. Keep the bound below one full extra sweep.
-        @test uncached_bytes > cached_bytes + n*n*sizeof(ComplexF64)
+        # Four cached nodes own four shifted matrices. The uncached solve
+        # refactorizes in one shared buffer, with only a new pivot vector per LU.
+        @test cached_bytes > uncached_bytes + n*n*sizeof(ComplexF64)
     end
 end

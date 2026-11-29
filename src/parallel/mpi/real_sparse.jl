@@ -48,6 +48,7 @@ function mpi_feast_scsrgv!(A::SparseMatrixCSC{T,Int}, B::SparseMatrixCSC{T,Int},
                                     _feast_residual_scale(Emin, Emax), root, comm)
     res_scale === nothing && return FeastResult{T,T}(T[],zeros(T,N,0),0,T[],
         Int(Feast_ERROR_LAPACK),T(Inf),0)
+    convergence_tol, _ = _feast_contour_residual_limits(eps_tolerance, res_scale, (Emin, Emax))
 
     Q_proj_local = Matrix{Complex{T}}(undef, N, M0)   # this rank's resolvent sum
     Q_filtered = Matrix{T}(undef, N, M0)              # its real part, summed on root
@@ -127,7 +128,8 @@ function mpi_feast_scsrgv!(A::SparseMatrixCSC{T,Int}, B::SparseMatrixCSC{T,Int},
                 kept = loop >= _FEAST_SPURIOUS_MIN_LOOPS ?
                     _feast_screen_spurious!(keep, qf, qblk, res,
                                             M_found, eps_tolerance, lambda, Zne_global,
-                                            Wne_global; half=true, offset=offset) : nothing
+                                            Wne_global; half=true, offset=offset,
+                                            residual_scale=res_scale, interval=(Emin, Emax)) : nothing
                 if kept !== nothing
                     M = _feast_compact_pairs!(lambda, q, res, keep, M_found)
                     epsout = M > 0 ? maximum(view(res, 1:M)) : zero(T)
@@ -200,7 +202,7 @@ function mpi_feast_scsrgv!(A::SparseMatrixCSC{T,Int}, B::SparseMatrixCSC{T,Int},
                             feast_residual!(A, B, lambda, q, res, M,
                                             residual_Aq, residual_Bq, residual; scale=res_scale)
                             epsout = maximum(view(res, 1:M))
-                            status = epsout <= eps_tolerance ? 1 : 0
+                            status = epsout <= convergence_tol ? 1 : 0
                         end
                     end
                 end

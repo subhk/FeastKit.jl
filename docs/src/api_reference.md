@@ -549,6 +549,12 @@ backward error. Scaling both matrices by a common factor, or `A` alone (a
 change of units), leaves every residual and convergence decision unchanged. A
 zero `B*q` yields an infinite residual.
 
+For a narrow interval far from zero, an eigenpair can meet the requested
+relative tolerance while its absolute error exceeds the interval width.
+FEAST tightens the convergence check in that case. When the interval spans
+only a few representable numbers, it can return `Feast_ERROR_NO_CONVERGENCE`
+if rounding leaves the eigenvalue count ambiguous.
+
 **Access patterns:**
 ```@example apiresult
 using FeastKit, LinearAlgebra

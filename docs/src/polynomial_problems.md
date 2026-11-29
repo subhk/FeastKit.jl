@@ -358,12 +358,12 @@ end
 ### Scaling and Conditioning
 
 `feast_polynomial`, `feast_gepev!`/`feast_hepev!`/`feast_sypev!` and the
-sparse polynomial solvers balance the coefficients before linearizing: they
-solve for `μ = λ/γ` with coefficients `δ γ^k A_k`, where
-`γ = (‖A_0‖/‖A_d‖)^(1/d)` and `δ` makes the largest scaled coefficient 1, and
-map the eigenvalues back. The result therefore does not depend on the units of
-the coefficients or of `λ`. (A caller-supplied `solver` for the matrix-free
-companion system is used as given, without balancing.)
+sparse polynomial solvers balance the coefficients before linearizing. They
+solve for `μ = λ/γ` with coefficients `δ γ^k A_k`. The variable scale `γ` is
+a power of two near `(‖A_0‖/‖A_d‖)^(1/d)`, and `δ` brings the largest
+scaled coefficient norm into `[1,2)`. Each coefficient is scaled directly by
+its binary exponent. A caller-supplied `solver` for the matrix-free companion
+system receives the original coefficients.
 
 Balancing improves numerical scaling, but does not guarantee a
 well-conditioned polynomial. The same transformation written out by hand,
@@ -592,10 +592,13 @@ feast_scsrpevx!(coeffs, degree, center, radius, M0, fpm, Zne, Wne)
 
 The `*pev!` and `*csrpev!` drivers linearize the polynomial into a companion
 pencil of size `degree * N` and hand it to the general solver. The
-`feast_srcipev!` / `feast_grcipev!` pair instead works directly on the
-polynomial through its contour moments, so it never forms the larger pencil --
-at the cost of needing a contour that is not symmetric about the origin (see
-*Choosing a contour* below).
+`feast_srcipev!` and `feast_grcipev!` drivers first work directly with
+the polynomial through its contour moments. If higher moments reveal a
+direction lost from the reduced pencil, the coefficient-vector methods retry
+with two dense companion matrices of size `degree*N × degree*N`, using the
+original search region and `M0` columns. They check recovered vectors against
+the original polynomial. The raw reverse-communication methods return
+`Feast_ERROR_NO_CONVERGENCE` when they detect this loss of rank.
 
 ### RCI Interface
 

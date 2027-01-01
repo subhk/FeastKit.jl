@@ -7,9 +7,27 @@
 # how far the outer iteration converges. A column whose correction vanishes
 # (x_j an exact eigenvector, or a zero column) keeps b and α_j = 0, so the
 # solver never sees a zero right-hand side it did not see before.
+#
+# The first `coupled` columns of X only span eigenvectors together. Each right-hand side
+# gets the best combination of them, whose coefficients are returned.
 function _feast_warm_start_rhs!(R::AbstractMatrix, α::AbstractVector,
-                                BX::AbstractMatrix, AX::AbstractMatrix, z::Number)
-    @views for j in axes(BX, 2)
+                                BX::AbstractMatrix, AX::AbstractMatrix, z::Number,
+                                coupled::Int=0)
+    C = Matrix{eltype(R)}(undef, coupled, coupled)
+    if coupled > 0
+        BZ = view(BX, :, 1:coupled)
+        KZ = z .* BZ .- view(AX, :, 1:coupled)
+        C .= _feast_joint_start(KZ, BZ)
+        correction = view(R, :, 1:coupled)
+        correction .= BZ .- KZ * C
+        for j in 1:coupled
+            α[j] = zero(eltype(α))
+            0 < norm(view(correction, :, j)) < Inf && continue
+            C[:, j] .= 0
+            copyto!(view(correction, :, j), view(BZ, :, j))
+        end
+    end
+    @views for j in (coupled + 1):size(BX, 2)
         correction = R[:, j]
         rhs = BX[:, j]
         ax = AX[:, j]
@@ -26,11 +44,15 @@ function _feast_warm_start_rhs!(R::AbstractMatrix, α::AbstractVector,
         α[j] = zero(a)
         copyto!(correction, rhs)
     end
-    return R
+    return C
 end
 
-# Add the warm-start multiples back: Y = α X + (solution of the correction).
-function _feast_warm_start_finish!(Y::AbstractMatrix, α::AbstractVector, X::AbstractMatrix)
+# Add the warm-start multiples and combinations back:
+# Y = α X + X C + (solution of the correction).
+function _feast_warm_start_finish!(Y::AbstractMatrix, α::AbstractVector, X::AbstractMatrix,
+                                   C::AbstractMatrix)
+    coupled = size(C, 2)
+    coupled > 0 && mul!(view(Y, :, 1:coupled), view(X, :, 1:coupled), C, true, true)
     @inbounds for j in axes(Y, 2)
         a = α[j]
         iszero(a) && continue
@@ -111,7 +133,7 @@ function feast_matfree_srci!(A_op::MatrixFreeOperator{T},
     # Reject a bad N/M0/interval here, the way every other entry point does. The
     # kernel also refuses them, but by reporting an info code rather than
     # throwing, which would make this interface disagree with the rest.
-    fpm_vec = _feast_initial_parameters(fpm isa FeastParameters ? fpm.fpm : fpm, initial_subspace)
+    fpm_vec = _feast_initial_parameters(_ensure_feast_parameters(fpm), initial_subspace)
     fpm_vec[42] == 1 && throw(ArgumentError("mixed_precision requires assembled dense matrices"))
     check_feast_srci_input(N, M0, Emin, Emax, fpm_vec)
 
@@ -163,7 +185,7 @@ function feast_matfree_srci!(A_op::MatrixFreeOperator{T},
         elseif ijob[] == Int(Feast_RCI_SOLVE)
             if inner_tolerance !== nothing
                 final_tol = max(eps(T), T(0.1) * feast_tolerance(fpm_vec, T))
-                inner_tolerance[] = _feast_inner_tol(true, final_tol, epsout[], loop[])
+                inner_tolerance[] = _feast_inner_tol(true, final_tol, _feast_new_probes(srci_state), N)
             end
             # Solve (Ze[]*B - A) * Y = B*Q and store Y in workc.
             try
@@ -176,14 +198,14 @@ function feast_matfree_srci!(A_op::MatrixFreeOperator{T},
                     end
                 end
                 if warm
-                    _feast_warm_start_rhs!(warm_rhs, warm_alpha, mass_rhs, AX, Ze[])
+                    joint = _feast_warm_start_rhs!(warm_rhs, warm_alpha, mass_rhs, AX, Ze[])
                     linear_solver(workc, Ze[], warm_rhs)
-                    _feast_warm_start_finish!(workc, warm_alpha, work)
+                    _feast_warm_start_finish!(workc, warm_alpha, work, joint)
                 else
                     linear_solver(workc, Ze[], mass_rhs)
                 end
             catch err
-                err isa InterruptException && rethrow()
+                _feast_is_interrupt(err) && rethrow()
                 info[] = _feast_matfree_failure_info(err, catch_backtrace())
                 mode[] = 0
                 epsout[] = T(Inf)
@@ -215,7 +237,7 @@ function feast_matfree_srci!(A_op::MatrixFreeOperator{T},
 
     # Return results
     M_found = mode[]
-    return FeastResult{T, T}(
+    result = FeastResult{T, T}(
         lambda[1:M_found],
         q[:, 1:M_found],
         M_found,
@@ -224,6 +246,7 @@ function feast_matfree_srci!(A_op::MatrixFreeOperator{T},
         epsout[],
         loop[]
     )
+    return _feast_report(result, fpm_vec, N, M0, Emin, Emax)
 end
 
 """
@@ -263,7 +286,7 @@ function feast_matfree_grci!(A_op::MatrixFreeOperator{Complex{T}},
     end
 
     # Same up-front validation as the Hermitian matrix-free entry point.
-    fpm_vec = _feast_initial_parameters(fpm isa FeastParameters ? fpm.fpm : fpm, initial_subspace)
+    fpm_vec = _feast_initial_parameters(_ensure_feast_parameters(fpm), initial_subspace)
     fpm_vec[42] == 1 && throw(ArgumentError("mixed_precision requires assembled dense matrices"))
     check_feast_grci_input(N, M0, center, radius, fpm_vec)
 
@@ -318,7 +341,7 @@ function feast_matfree_grci!(A_op::MatrixFreeOperator{Complex{T}},
         elseif ijob[] == Int(Feast_RCI_SOLVE)
             if inner_tolerance !== nothing
                 final_tol = max(eps(T), T(0.1) * feast_tolerance(fpm_vec, T))
-                inner_tolerance[] = _feast_inner_tol(true, final_tol, epsout[], loop[])
+                inner_tolerance[] = _feast_inner_tol(true, final_tol, _feast_new_probes(grci_state), N)
             end
             # workc contains Q0. Form B*Q0 in separate scratch before the
             # callback overwrites workc with the shifted solution.
@@ -334,14 +357,15 @@ function feast_matfree_grci!(A_op::MatrixFreeOperator{Complex{T}},
                     end
                 end
                 if warm
-                    _feast_warm_start_rhs!(warm_rhs, warm_alpha, rhs, AX, Ze[])
+                    joint = _feast_warm_start_rhs!(warm_rhs, warm_alpha, rhs, AX, Ze[],
+                                                   length(grci_state.search.parts))
                     linear_solver(workc, Ze[], warm_rhs)
-                    _feast_warm_start_finish!(workc, warm_alpha, trial)
+                    _feast_warm_start_finish!(workc, warm_alpha, trial, joint)
                 else
                     linear_solver(workc, Ze[], rhs)
                 end
             catch err
-                err isa InterruptException && rethrow()
+                _feast_is_interrupt(err) && rethrow()
                 info[] = _feast_matfree_failure_info(err, catch_backtrace())
                 mode[] = 0
                 epsout[] = T(Inf)
@@ -368,7 +392,7 @@ function feast_matfree_grci!(A_op::MatrixFreeOperator{Complex{T}},
     end
 
     M_found = mode[]
-    return FeastGeneralResult{T}(
+    result = FeastGeneralResult{T}(
         lambda[1:M_found],
         q[:, 1:M_found],
         M_found,
@@ -377,4 +401,5 @@ function feast_matfree_grci!(A_op::MatrixFreeOperator{Complex{T}},
         epsout[],
         loop[]
     )
+    return _feast_report(result, fpm_vec, N, M0, center, radius)
 end

@@ -18,6 +18,7 @@ makedocs(
     doctest = true,
     format = Documenter.HTML(
         prettyurls = get(ENV, "CI", "") == "true",
+        edit_link = "main",
         canonical = "https://subhk.github.io/FeastKit.jl/stable/",
         assets = String[],
         size_threshold = 500 * 1024,  # 500 KB

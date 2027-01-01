@@ -8,60 +8,66 @@ using Random
     seed = hash((N, M0))
     rng = MersenneTwister(seed)
     for j in 1:M0
-        randn!(rng, view(work, :, j))
-        col_norm = norm(view(work, :, j))
+        column = view(work, :, j)
+        randn!(rng, column)
+        col_norm = norm(column)
         if col_norm == 0
-            work[1, j] = one(T)
+            column[1] = one(T)
             col_norm = one(T)
         end
-        work[:, j] ./= col_norm
+        column ./= col_norm
     end
     return work
 end
 
 @inline function _feast_seeded_subspace_complex!(work::AbstractMatrix{Complex{T}}) where T<:Real
-    # Use REAL random values for initialization (zero imaginary parts)
-    # This is correct for Hermitian eigenvalue problems because eigenvectors are real
-    # (or can be chosen to be real for degenerate eigenvalues)
-    # Using complex random values causes poor initial overlap with real eigenvectors
+    # Keep the deterministic real probes used by the complex drivers.
     N, M0 = size(work)
     M0 == 0 && return work
     seed = hash((N, M0, :complex))
     rng = MersenneTwister(seed)
     for j in 1:M0
+        column = view(work, :, j)
         for i in 1:N
-            work[i, j] = Complex{T}(randn(rng, T), zero(T))  # Real values only
+            column[i] = Complex{T}(randn(rng, T), zero(T))
         end
-        col_norm = norm(view(work, :, j))
+        col_norm = norm(column)
         if col_norm == 0
-            work[1, j] = Complex{T}(one(T), zero(T))
+            column[1] = one(Complex{T})
             col_norm = one(T)
         end
-        work[:, j] ./= col_norm
+        column ./= col_norm
     end
     return work
 end
 
 # Zolotarev quadrature tables - precomputed optimal rational approximation points
-# Translated from FEAST libnum.f90 (Stefan Guettel, Eric Polizzi 2013-2015)
 # Format: ZOLOTAREV_TABLES[n] = (we0, [(xe1, we1), (xe2, we2), ...])
 # where we0 is the weight for k=0 (initialization), and (xek, wek) are nodes/weights for k=1..n
+#
+# A Zolotarev filter is within E of 1 on |x| <= 1/G and within E of 0 on |x| >= G, with
+# the smallest possible E, and 1/2 at the endpoints ±1. From 4 nodes on, the tables are
+# those of FEAST libnum.f90 (Stefan Guettel, Eric Polizzi 2013-2015), with G = 1.002. That
+# steep a filter needs several nodes: with 1 to 3, E is 0.498, 0.418 and 0.264, hardly
+# below the 1/2 at the endpoints, and a solve would take 26 loops (3 nodes), about 150 (2)
+# or thousands (1). The rules for 1 to 3 nodes are therefore for G = 2.
+# rate = E / (1 - E)
 
 const ZOLOTAREV_TABLES = Dict{Int, Tuple{ComplexF64, Vector{Tuple{ComplexF64, ComplexF64}}}}(
-    # n=1: rate = 9.92e-1
-    1 => (complex(-0.49800399400799011, 0.0),
-          [(complex(0.0, 1.0), complex(0.0, 0.99800399400799011))]),
+    # n=1: rate = 1.43e-1
+    1 => (complex(-0.125, 0.0),
+          [(complex(0.0, 1.0), complex(0.0, 0.625))]),
 
-    # n=2: rate = 7.18e-1
-    2 => (complex(0.41805096443248230, 0.0),
-          [(complex(-0.99900149850137365, 0.044676682867128663), complex(-0.040933604666346268, 0.0018306055366585177)),
-           (complex(0.99900149850137365, 0.044676682867128663), complex(0.040933604666346268, 0.0018306055366585177))]),
+    # n=2: rate = 8.13e-3
+    2 => (complex(0.0080666151680218301, 0.0),
+          [(complex(-0.79056941504209488, 0.61237243569579447), complex(-0.19445374414314737, 0.15062322253481755)),
+           (complex(0.79056941504209488, 0.61237243569579447), complex(0.19445374414314737, 0.15062322253481755))]),
 
-    # n=3: rate = 3.58e-1
-    3 => (complex(-0.26356075833756432, 0.0),
-          [(complex(-0.99992162986865651, 0.012519349855705481), complex(-0.0094403480868925395, 0.00011819628351771121)),
-           (complex(0.0, 1.0), complex(0.0, 0.74467858236516826)),
-           (complex(0.99992162986865651, 0.012519349855705481), complex(0.0094403480868925395, 0.00011819628351771121))]),
+    # n=3: rate = 5.13e-4
+    3 => (complex(-0.0005123471094089022, 0.0),
+          [(complex(-0.91409579586368106, 0.40549830577247004), complex(-0.13199735374078425, 0.058554807439809689)),
+           (complex(0.0, 1.0), complex(0.0, 0.21170814444689276)),
+           (complex(0.91409579586368106, 0.40549830577247004), complex(0.13199735374078425, 0.058554807439809689))]),
 
     # n=4: rate = 1.71e-1
     4 => (complex(0.14575533545956809, 0.0),
@@ -492,12 +498,16 @@ function feast_customcontour(Zne::Vector{Complex{T}},
     # sin(2π/ne)/(2π/ne), 0.90 at 8 nodes, and two nodes gave zero weights.
     # A constant translation has zero derivative. Remove it before the DFT
     # so rounding in the nonzero-frequency sums is set by the contour's extent.
-    origin = first(Zne)
-    coeffs = Vector{Complex{T}}(undef, ne)
+    # Evaluate each phase once on a single period. Forming 2π*k*j in the
+    # input precision can overflow Float16 and corrupt high modes in Float32.
+    R = promote_type(T, Float64)
+    roots = [cispi(2 * R(k) / ne) for k in 0:(ne - 1)]
+    samples = Complex{R}.(Zne) .- Complex{R}(first(Zne))
+    coeffs = Vector{Complex{R}}(undef, ne)
     for k in 1:(ne - 1)
-        acc = zero(Complex{T})
+        acc = zero(Complex{R})
         for j in 0:(ne - 1)
-            acc += (Zne[j + 1] - origin) * cis(-T(2π) * k * j / ne)
+            acc += samples[j + 1] * conj(roots[mod(k * j, ne) + 1])
         end
         coeffs[k + 1] = acc / ne
     end
@@ -506,11 +516,11 @@ function feast_customcontour(Zne::Vector{Complex{T}},
     wavenumber(k) = 2k < ne ? k : (2k == ne ? 0 : k - ne)
     Wne = Vector{Complex{T}}(undef, ne)
     for j in 0:(ne - 1)
-        deriv = zero(Complex{T})
+        deriv = zero(Complex{R})
         for k in 1:(ne - 1)
             κ = wavenumber(k)
             κ == 0 && continue
-            deriv += (im * κ) * coeffs[k + 1] * cis(T(2π) * κ * j / ne)
+            deriv += (im * κ) * coeffs[k + 1] * roots[mod(k * j, ne) + 1]
         end
         Wne[j + 1] = deriv / (im * ne)
     end
@@ -632,15 +642,15 @@ function feast_rationalx(Zne::AbstractVector{Complex{T}},
 end
 
 """
-    feast_rational(Emin, Emax, fpm, lambda)
+    feast_rational(lambda, Emin, Emax, fpm)
 
 Compute rational function values for real eigenvalues using default ellipsoid contour.
-Direct translation of dfeast_rational from Fortran.
+Follows dfeast_rational from Fortran, with the eigenvalues as the first argument.
 
 # Arguments
+- `lambda`: Real eigenvalues to evaluate
 - `Emin, Emax`: Search interval bounds
 - `fpm`: FEAST parameters (fpm[2]=nodes, fpm[16]=integration type, fpm[18]=aspect ratio)
-- `lambda`: Real eigenvalues to evaluate
 
 # Returns
 - Vector of rational function values
@@ -668,10 +678,8 @@ end
 Compute rational function values for complex eigenvalues using custom contour.
 Direct translation of zfeast_grationalx from Fortran.
 
-`lambda` keeps the same element type as the nodes on purpose: there is a second
-method taking `(lambda, Zne, Wne)` in the opposite order, and when every
-argument is a complex vector the two are told apart only by how tightly this
-one binds its type parameters.
+Nodes, weights and evaluation points may have different precisions. The
+calculation uses their promoted floating-point type in the order shown above.
 
 # Arguments
 - `Zne`: Integration nodes (full contour)
@@ -681,39 +689,41 @@ one binds its type parameters.
 # Returns
 - Vector of complex rational function values
 """
-function feast_grationalx(Zne::AbstractVector{Complex{T}},
-                          Wne::AbstractVector{Complex{T}},
-                          lambda::AbstractVector{Complex{T}}) where T<:Real
+function feast_grationalx(Zne::AbstractVector{Complex{TZ}},
+                          Wne::AbstractVector{Complex{TW}},
+                          lambda::AbstractVector{Complex{TL}}) where {TZ<:Real,TW<:Real,TL<:Real}
     ne = length(Zne)
     ne == length(Wne) ||
         throw(ArgumentError("Zne and Wne must have the same length; got $(ne) and $(length(Wne)). " *
                             "The argument order is (Zne, Wne, lambda)."))
-    M = length(lambda)
-    f = Vector{Complex{T}}(undef, M)
+    CT = Complex{float(promote_type(TZ, TW, TL))}
+    f = Vector{CT}(undef, length(lambda))
 
     # Compute rational function (matches zfeast_grationalx exactly)
     # f(λ) = Σ Wne[e] / (Zne[e] - λ)  (full contour, no factor of 2)
-    for j in 1:M
-        f[j] = zero(Complex{T})
-        for e in 1:ne
-            f[j] += Wne[e] / (Zne[e] - lambda[j])
+    for (j, value) in enumerate(lambda)
+        λ = CT(value)
+        acc = zero(CT)
+        for (z, w) in zip(Zne, Wne)
+            acc += CT(w) / (CT(z) - λ)
         end
+        f[j] = acc
     end
 
     return f
 end
 
 """
-    feast_grational(Emid, r, fpm, lambda)
+    feast_grational(lambda, Emid, r, fpm)
 
 Compute rational function values for complex eigenvalues using default ellipsoid contour.
-Direct translation of zfeast_grational from Fortran.
+Follows zfeast_grational from Fortran, with the eigenvalues as the first argument.
 
 # Arguments
+- `lambda`: Complex eigenvalues to evaluate
 - `Emid`: Center of search region (complex)
 - `r`: Radius of search region
 - `fpm`: FEAST parameters (fpm[8]=nodes, fpm[16]=integration type, etc.)
-- `lambda`: Complex eigenvalues to evaluate
 
 # Returns
 - Vector of complex rational function values
@@ -740,18 +750,6 @@ function feast_rationalx(lambda::AbstractVector{T},
         Vector{base}(lambda))
 end
 
-function feast_grationalx(lambda::AbstractVector{Complex{T}},
-                          Zne::AbstractVector{Complex{TZ}},
-                          Wne::AbstractVector{Complex{TW}}) where {T<:Real, TZ<:Real, TW<:Real}
-    ne = length(Zne)
-    ne == length(Wne) || throw(ArgumentError("Zne and Wne must have the same length"))
-    base = promote_type(T, TZ, TW)
-    return feast_grationalx(
-        Vector{Complex{base}}(Zne),
-        Vector{Complex{base}}(Wne),
-        Vector{Complex{base}}(lambda))
-end
-
 # Legacy alias for backward compatibility
 const feast_rational_expert = feast_rationalx
 
@@ -773,7 +771,7 @@ function feast_inside_gcontour(lambda::Complex{T}, Emid::Complex{T}, r::T;
         if fpm18 > 0
             aspect_ratio = fpm18 * T(0.01)
         end
-        if fpm19 != 0
+        if fpm19 != 0 && fpm19 != FEAST_UNINITIALIZED
             rotation_theta = (fpm19 / T(180)) * T(π)
         end
     end
@@ -867,30 +865,48 @@ end
 # any vector passed at scale 1e-8, and near-zero eigenvalues of large matrices
 # could never converge.
 
+# For unit random probes, E‖(AR)[i,:]‖² = (M0/N) ‖A[i,:]‖². Retain this
+# estimate for endpoint checks in partial bases. In the full basis the
+# actual entries of A are available at the projection step.
+function _feast_probe_row_norms!(rows::Vector{T}, AR) where T
+    n, m = size(AR)
+    n == m && return empty!(rows)
+    resize!(rows, n)
+    factor = T(sqrt(n / m))
+    for i in 1:n
+        rows[i] = factor * norm(view(AR, i, :))
+    end
+    return rows
+end
+
 # σ estimated from a probe block R as ||A R||_F / ||B R||_F: the root-mean-square
 # eigenvalue magnitude for a normal pencil. Returns zero when the probes give
 # no usable scale (for example A = 0), so the caller can fall back.
-function _feast_spectral_scale(AR::AbstractMatrix, BR::AbstractMatrix)
+function _feast_spectral_scale(AR::AbstractMatrix, BR::AbstractMatrix; rows=nothing)
+    rows === nothing || _feast_probe_row_norms!(rows, AR)
     na = norm(AR)
     nb = norm(BR)
     σ = nb > zero(nb) ? na / nb : zero(na)
     return isfinite(σ) ? σ : zero(σ)
 end
 
-# Driver-side estimate for solver loops that hold A and B themselves.
-_feast_spectral_scale(A, B, R::AbstractMatrix) =
-    _feast_spectral_scale(A * R, B === nothing ? R : B * R)
+# Use the driver's projection scratch for the initial probe products.
+function _feast_spectral_scale!(AR, BR, A, B, R; rows=nothing)
+    mul!(AR, A, R)
+    B === nothing || mul!(BR, B, R)
+    return _feast_spectral_scale(AR, B === nothing ? R : BR; rows)
+end
 
 # The same estimate for storage that is only reachable through mat-vecs, such
 # as LAPACK band storage: `applyA!(y, x)` and `applyB!(y, x)` write A*x and B*x.
-function _feast_banded_spectral_scale(R::AbstractMatrix, applyA!, applyB!)
+function _feast_banded_spectral_scale(R::AbstractMatrix, applyA!, applyB!; rows=nothing)
     AR = similar(R)
     BR = similar(R)
     for j in axes(R, 2)
         applyA!(view(AR, :, j), view(R, :, j))
         applyB!(view(BR, :, j), view(R, :, j))
     end
-    return _feast_spectral_scale(AR, BR)
+    return _feast_spectral_scale(AR, BR; rows)
 end
 
 """
@@ -927,11 +943,14 @@ end
 # The caller's registration is left untouched.
 function _feast_with_scaled_contour(f, fpm::Vector{Int}, ::Type{T}, γ::T) where T<:Real
     inner = copy(fpm)
+    inner[1] = 0    # only the original problem is reported, by the caller
     contour = feast_get_custom_contour(T, fpm)
     contour === nothing && return f(inner)
     inner[29] = 0   # a fresh registration must not replace the caller's
+    e = contour.ellipse
     scaled = FeastContour{T}(contour.Zne ./ γ, contour.Wne ./ γ,
-                             contour.vertices === nothing ? nothing : contour.vertices ./ γ)
+                             contour.vertices === nothing ? nothing : contour.vertices ./ γ,
+                             e === nothing ? nothing : _FeastEllipse{T}(e.center / γ, e.a / γ, e.b / γ, e.rotation))
     feast_set_custom_contour!(inner, scaled)
     try
         return f(inner)
@@ -945,12 +964,36 @@ end
 # uses its farthest node, which also covers user-registered contours that
 # (Emid, r) do not describe.
 _feast_residual_scale(Emin::Real, Emax::Real) = max(abs(Emin), abs(Emax))
+_feast_residual_scale(interval::Tuple{Real,Real}) = _feast_residual_scale(interval...)
 _feast_residual_scale(Zne::AbstractVector{<:Complex}) =
     isempty(Zne) ? zero(real(eltype(Zne))) : maximum(abs, Zne)
 
 # The residual floor: the measured spectral scale, or the region magnitude.
 _feast_residual_floor(spectral::Real, region::Real) =
     spectral > zero(spectral) ? oftype(float(region), spectral) : float(region)
+
+# Projection can lose digits near an endpoint or far below the spectral
+# scale. Re-evaluate the quotient from the products needed for the residual.
+@inline function _feast_interval_quotient(λ::T, x, Ax, Bx, interval, scale) where T<:Real
+    interval === nothing && return λ
+    lo, hi = interval
+    # The projection has already checked a value rounded to either endpoint.
+    (λ == lo || λ == hi) && return λ
+    small = scale !== nothing && abs(λ) < sqrt(sqrt(eps(T))) * scale
+    near = (T === Float32 || T === Float16) &&
+           min(λ - lo, hi - λ) < sqrt(sqrt(eps(T))) * (hi/2 - lo/2)
+    small || near || return λ
+    W = eltype(x) <: Complex ? ComplexF64 : Float64
+    a = b = 0.0
+    @inbounds for i in eachindex(x, Ax, Bx)
+        xi = conj(W(x[i]))
+        a += real(xi * W(Ax[i]))
+        b += real(xi * W(Bx[i]))
+    end
+    b > 0 || return λ
+    updated = T(a / b)
+    return lo <= updated <= hi ? updated : λ
+end
 
 # Normalize by B*q so a common rescaling of A and B cannot change convergence,
 # and by max(|λ|, scale) so that rescaling A alone cannot either (see above).
@@ -989,12 +1032,63 @@ back to 1.
 """
 function _feast_filter_response(lambda::Number, Zne::AbstractVector,
                                 Wne::AbstractVector, half::Bool; offset::Real = 0)
+    ρ = abs(_feast_filter_value(lambda, Zne, Wne, half; offset))
+    return isfinite(ρ) ? ρ : one(ρ)
+end
+
+function _feast_filter_value(lambda, Zne, Wne, half; offset)
     acc = zero(promote_type(eltype(Wne), eltype(Zne), typeof(lambda)))
     @inbounds for e in eachindex(Zne, Wne)
         acc += Wne[e] / (Zne[e] - lambda)
     end
-    ρ = half ? abs(2 * real(acc) + offset) : abs(acc + offset)
-    return isfinite(ρ) ? ρ : one(ρ)
+    return half ? 2 * real(acc) + offset : acc + offset
+end
+
+# Certify a lower bound on |ρ| throughout a real interval. For x in [a,b]
+# and midpoint c, the change in each w/(z-x) is at most
+# |w/(z-c)| * |x-c| / dist(z,[a,b]). Bisect only inconclusive intervals.
+# A pole or an unresolved bound gives no evidence for discarding a pair.
+function _feast_interval_response_exceeds(bound, lo, hi, Zne, Wne, half; offset=0)
+    R = promote_type(Float64, real(eltype(Zne)))
+    # A near-boundary exterior value may require deep refinement at one end.
+    # Limit total work for nearly flat or singular filters separately.
+    splits_left = Ref(4095)
+    function exceeds(a, b, depth)
+        c, h = a/2 + b/2, b/2 - a/2
+        acc = zero(Complex{R})
+        variation = zero(R)
+        mass = zero(R)
+        for i in eachindex(Zne, Wne)
+            z = Complex{R}(Zne[i])
+            distance = hypot(real(z) - clamp(real(z), a, b), imag(z))
+            iszero(distance) && return false
+            term = Complex{R}(Wne[i]) / (z - c)
+            mass += abs(term)
+            acc += term
+            variation += abs(term) * (h / distance)
+        end
+        response = half ? abs(2 * real(acc) + offset) : abs(acc + offset)
+        response > bound || return false
+        halves = half ? 2 : 1
+        roundoff = (length(Zne) + 4) * eps(R) * (halves * mass + abs(offset))
+        response - halves * variation > bound + roundoff && return true
+        depth > 0 && splits_left[] > 0 && a < c < b || return false
+        splits_left[] -= 1
+        return exceeds(a, c, depth - 1) && exceeds(c, b, depth - 1)
+    end
+    return exceeds(R(lo), R(hi), precision(R))
+end
+
+# Strongest observed column response of this contour sweep. Check all active
+# columns so a direction supported on a small mass entry is visible.
+function _feast_max_filter_gain(Y, X, ncols)
+    gain = zero(real(eltype(X)))
+    for j in 1:ncols
+        xnorm = norm(view(X, :, j))
+        iszero(xnorm) && continue
+        gain = max(gain, norm(view(Y, :, j)) / xnorm)
+    end
+    return gain
 end
 
 # Refinement loops that must have completed before a Ritz pair may be declared
@@ -1003,400 +1097,693 @@ end
 # converging has a filter response near |ρ(λ)| >= 1/2.
 const _FEAST_SPURIOUS_MIN_LOOPS = 2
 
-"""
-    _feast_filter_rank(Y, X; scale=1)
+# Random columns that a search follows. More of them hardly help.
+const _FEAST_PROBES = 16
 
-Number of eigendirections in `span(X)` that the contour filter keeps: the
-eigenvalues `μ` of the filter restricted to that subspace, `G = X⁺ Y` with
-`Y = ρ(B⁻¹A) X`, that reach `_FEAST_SPURIOUS_RESPONSE * scale` in magnitude,
-where `scale` is the filter's in-region response. Once the
-subspace holds the region's eigenvectors, `G` approximates the restriction of
-the spectral projector, whose eigenvalues are 1 on in-region directions and 0
-elsewhere — independently of how the Rayleigh-Ritz basis mixes them.
+function _FeastSearch(Zne::Vector{Complex{T}}, Wne::Vector{Complex{T}}, boundary) where T<:Real
+    edge = _feast_edge_values(boundary, Zne, Wne)
+    _, radius = _feast_contour_extent(Zne)
+    return _FeastSearch{T}(Zne, Wne, radius, boundary, filter(isfinite, edge), _feast_filter_floor(edge),
+                           Matrix{Complex{T}}(undef, 0, 0), zero(T), T(Inf), zero(T), 0, 0, 0, false,
+                           T[], T[], Matrix{Complex{T}}(undef, 0, 0))
+end
 
-`G` comes from the normal equations `(XᴴX) G = XᴴY`, which touch `X` and `Y`
-only through two small products. When `XᴴX` is too ill-conditioned for that,
-a pivoted QR of `X` drops its dependent columns instead.
+# (Re)start a search with random unit vectors: the first columns of `probes`.
+function _feast_start_search!(search::_FeastSearch{T}, probes;
+                              count=min(size(probes, 2), _FEAST_PROBES)) where T<:Real
+    search.image = probes[:, 1:count]
+    search.share = _feast_probe_share(T, count, size(probes, 1))
+    search.hidden, search.lost, search.needed, search.members = T(Inf), zero(T), 0, 0
+    search.sweeps, search.drowned = 0, false
+    search.parts, search.errors = T[], T[]
+    return search
+end
+
+# The components of `p` random unit vectors of length N along a given direction have
+# about the norm √(p/N). It is smaller than this with a probability of P at most:
+# a χ variable with p degrees of freedom is below q with less than
+# (q²/2)^(p/2) / Γ(p/2 + 1).
+function _feast_probe_share(::Type{T}, p::Integer, N::Integer) where T<:Real
+    P = max(1e-6, sqrt(eps(T)))
+    logΓ = sum(log, (p / 2):-1:0.5) + (isodd(p) ? log(pi) / 2 : 0.0)
+    return T(sqrt(2 / N) * exp((log(P) + logΓ) / p))
+end
+
 """
-function _feast_filter_rank(Y::AbstractMatrix, X::AbstractMatrix; scale::Real = 1)
-    m = size(X, 2)
-    m == 0 && return 0
-    RT = real(eltype(X))
-    G = nothing
-    gram = X' * X
-    chol = cholesky!(Hermitian(gram); check=false)
-    if issuccess(chol)
-        dU = abs.(diag(chol.U))
-        # The Gram matrix squares the conditioning of X; accept it only while
-        # X itself stays well inside sqrt(eps)-conditioning.
-        if minimum(dU) > eps(RT)^(1 // 4) * maximum(dU)
-            G = chol \ (X' * Y)
+    _feast_follow_probes!(search, Y, X, ritz, res, keep, scale)
+
+Take the random probes of a general solve through one more contour sweep, which has
+filtered the trial vectors `X` to `Y`. Return whether they show that the pairs marked
+in `keep`, which had converged before, are all that the contour encloses.
+
+An enclosed eigenvector with eigenvalue `λ` has a left eigenvector `w`, taken of unit
+length, that is orthogonal to all the other eigenvectors. A sweep multiplies `wᴴv` by
+`ρ(λ)` for every vector `v`. Divided by `floor <= |ρ(λ)|` after each sweep, the image
+of the probes therefore keeps at least the `share` in the direction `w` that they had
+at random. This holds however far from normal the problem is, and for sweeps in
+which strong eigenvectors cancel each other. The image is a combination `X * A`, so
+the eigenvector can be missing only if some trial vector `x` has enough of it. Of a
+unit vector `x`, that part `|wᴴx|` is at most
+
+- `‖y‖ / floor`, where `y` is the filtered `x`,
+- `‖y - ρ(θ)x‖ / |ρ(λ) - ρ(θ)|` for a pair with its Ritz value `θ` outside,
+- about `r / |λ - θ|` for one inside with the residual `r`. This leaves nothing in a
+  converged pair. The final pairs have to include it, or its own eigenvector would
+  be missing (`needed`).
+
+`ritz` holds the Ritz values of `X` as far as they are known, those inside first,
+and `res` the residuals of these, which were divided by `max(|θ|, scale)`.
+"""
+function _feast_follow_probes!(search::_FeastSearch{T}, Y, X, ritz, res, keep, scale) where T<:Real
+    N, n = size(X)
+    M = length(res)
+    block = length(search.parts)
+    search.sweeps += 1
+    A = _feast_probe_coefficients!(X, search.image)
+    if A === nothing
+        search.lost, search.drowned = T(Inf), true
+        return false
+    end
+    search.lost += opnorm(search.image)
+    search.hidden, search.needed = zero(T), 0
+    ρ = [_feast_filter_value(θ, search.Zne, search.Wne, false; offset=0) for θ in ritz]
+    strong = _feast_strong_vectors(search, Y, X, ρ, ritz, res, scale)
+    strongest = unsettled = zero(T)
+    accurate = count(<=(_feast_ritz_dependence_tol(T) * scale), search.errors)
+    if block > 0
+        ρ[1:block] .= argmax(abs, view(ρ, 1:block))
+        kept = findall(view(keep, 1:block))
+        if length(kept) < block
+            # What of the image lies inside, but not in the converged Ritz vectors?
+            K = Matrix(qr(search.mix[:, kept]).Q)
+            C = A[1:block, :]
+            unsettled = opnorm(C - K * (K' * C))
         end
     end
-    if G === nothing
-        F = qr(X, ColumnNorm())
-        d = abs.(diag(F.R))
-        (isempty(d) || !(d[1] > zero(RT))) && return 0
-        r = count(>(sqrt(eps(RT)) * d[1]), d)
-        p = F.p[1:r]
-        # X[:, p] = Q R, so X_r⁺ = R_r⁻¹ Q_rᴴ for the leading r pivoted columns.
-        QtY = (F.Q' * Y[:, p])[1:r, :]
-        G = UpperTriangular(F.R[1:r, 1:r]) \ QtY
+    for j in 1:n
+        x, y, a = view(X, :, j), view(Y, :, j), view(A, j, :)
+        weight = norm(x) * norm(a)
+        iszero(weight) && continue
+        gain = norm(y) / (norm(x) * search.floor)
+        part = min(one(T), _feast_unexplained_norm(y, strong, j) / (norm(x) * search.floor))
+        if j <= M
+            if part * weight > search.share / (10 * M)
+                search.needed += 1
+                full = part
+                part = min(part, _feast_known_part(search, j, ritz, res, scale, N))
+                j <= block || keep[j] || (unsettled += (full - part) * weight)
+            end
+        elseif j <= length(ritz)
+            part = min(part, _feast_outside_part(search, ritz[j], ρ[j], y, x, scale, strong, j))
+        end
+        part *= weight
+        # Rounding leaves a trace of the others even in the most accurate vector.
+        trace = _feast_residual_roundoff(T, N) * weight
+        # Rounding errors grow with the image. Cut down a vector that hides less of
+        # an enclosed eigenvector than they soon would. Its own eigenvector has to stay
+        # visible (`needed`), so allow only for the growth of that one. The first vectors
+        # of a block can be all that shows its nearly parallel eigenvectors. Leave them
+        # until rounding errors matter. From then on, as many pairs have to stay as the
+        # block has accurate directions.
+        growth = max(one(T), j <= length(ritz) ? min(gain, abs(ρ[j]) / search.floor) : gain)
+        strength = weight * growth
+        negligible = search.share / (1000 * n)
+        if strength > 100 * search.share && part < max(negligible, eps(T) * strength) &&
+           (j > block || trace * growth > negligible)
+            j <= block && (search.members = max(search.members, accurate))
+            a .*= 100 * search.share / strength
+            search.lost += max(part, trace)
+        else
+            search.hidden += max(part, trace)
+            strongest = max(strongest, gain * weight)
+        end
     end
-    μ = try
-        eigvals(G)
+    mul!(search.image, Y, A, inv(search.floor), false)
+    # The rounding errors of this sweep. The next one will measure them.
+    noise = 10 * eps(T) * strongest
+    search.drowned = search.lost + noise >= search.share
+    if noise >= search.share && search.sweeps == 1
+        @warn "An eigenvalue lies on a contour node, which hides the others. Move the contour slightly." maxlog=1
+    end
+    return count(view(keep, 1:M)) >= search.members &&
+           search.hidden + search.lost + unsettled < search.share
+end
+
+"""
+    _feast_next_trial!(search, Q, X, ritz, res, M, rank) -> (M, known, active)
+
+Fill the trial space `Q` of a general solve for the next sweep with the first `rank` Ritz
+vectors in `X`, those of the `M` pairs inside first.
+
+An eigenvalue next to a contour node can amplify the random probes until its rounding
+errors drown them, before its own vector is accurate enough to be cut down. Then follow
+new probes behind the strongly amplified Ritz vectors, which are accurate by now.
+
+Returned are the numbers of pairs inside, of trial vectors with a Ritz value, and of
+trial vectors. `ritz` and `res` are updated to match.
+"""
+function _feast_next_trial!(search::_FeastSearch{T}, Q, X, ritz, res, M, rank) where T<:Real
+    M0 = size(Q, 2)
+    search.parts, search.errors = T[], T[]
+    if search.drowned && search.sweeps > 1
+        ρ(θ) = _feast_filter_value(θ, search.Zne, search.Wne, false; offset=0)
+        strong = findall(j -> abs(ρ(ritz[j])) > 10 * search.floor, 1:rank)
+        known = length(strong)
+        if 0 < known < M0
+            inside = count(<=(M), strong)
+            ritz[1:known] = ritz[strong]
+            res[1:inside] = res[strong[1:inside]]
+            Q[:, 1:known] = view(X, :, strong)
+            # A block of another size gets other random numbers than the first one.
+            probes = _feast_seeded_subspace_complex!(view(Q, :, (known + 1):M0))
+            _feast_start_search!(search, probes)
+            return inside, known, M0
+        end
+    end
+    copyto!(view(Q, :, 1:rank), view(X, :, 1:rank))
+    return M, rank, rank
+end
+
+# Least squares coefficients A of the image X * A, or nothing if that fails. Only the
+# rest is left in `image`.
+function _feast_probe_coefficients!(X::AbstractMatrix{CT}, image) where CT
+    try
+        gram = cholesky!(Hermitian(X' * X); check=false)
+        # It squares the conditioning of X, so use it only well inside sqrt(eps), and
+        # correct the result once.
+        d = abs.(diag(gram.factors))
+        accurate = issuccess(gram) && minimum(d) > eps(real(CT))^(1 // 4) * maximum(d)
+        A = accurate ? ldiv!(gram, X' * image) : qr(X, ColumnNorm()) \ image
+        mul!(image, X, A, -1, 1)
+        if accurate
+            correction = ldiv!(gram, X' * image)
+            mul!(image, X, correction, -1, 1)
+            A .+= correction
+        end
+        return A
     catch err
-        @debug "Restricted filter eigenvalues failed; skipping the rank check" exception=err
-        return m
+        _feast_is_interrupt(err) && rethrow()
+        @debug "The probes could not be expressed in the trial vectors" exception=err
+        return nothing
     end
-    all(isfinite, μ) || return m
-    return count(v -> abs(v) >= _FEAST_SPURIOUS_RESPONSE * scale, μ)
 end
 
-# Keep the residual checks local when a large translation makes the usual
-# near-convergence window cover the whole contour. Both limits remain in
-# spectral-relative units, with an allowance for cancellation in A*x - λ*B*x.
-function _feast_contour_residual_limits(tol::Real, residual_scale, Zne::AbstractVector)
+# Part of a missing enclosed eigenvector that a trial vector can have, beyond what
+# rounding leaves in it, if its Ritz value θ lies inside. No enclosed eigenvalue is
+# taken to be closer to θ than radius / 4: the probes have independent components
+# along two such eigenvectors, which no single trial vector can represent.
+_feast_inside_part(search::_FeastSearch{T}, θ, res, scale, N) where T<:Real =
+    4 * max(res - _feast_residual_roundoff(T, N), zero(T)) * max(abs(θ), scale) / search.radius
+
+# The same for the trial vector j of those inside, which may belong to a block.
+_feast_known_part(search::_FeastSearch, j, ritz, res, scale, N) =
+    j <= length(search.parts) ? search.parts[j] : _feast_inside_part(search, ritz[j], res[j], scale, N)
+
+# The same if θ lies outside, where ρ is the filter's value and y the filtered trial
+# vector x. The filter takes its values inside away from ρ if it does so along the boundary.
+function _feast_outside_part(search::_FeastSearch{T}, θ, ρ, y, x, scale, strong=nothing, j=0) where T<:Real
+    (; Zne, Wne) = search
+    slope = abs(sum(e -> Wne[e] / (Zne[e] - θ)^2, eachindex(Zne, Wne)))
+    isfinite(ρ) && isfinite(slope) || return one(T)
+    # An eigenvalue on the boundary to rounding accuracy may be on either side.
+    distance = max(_feast_polygon_distance(θ, search.boundary), sqrt(eps(T)) * search.radius)
+    gap = min(minimum(v -> abs(v - ρ), search.edge; init=T(Inf)), slope * distance)
+    gap = max(gap, search.floor - abs(ρ))
+    defect = strong === nothing ? sqrt(sum(i -> abs2(y[i] - ρ * x[i]), eachindex(x, y))) :
+             _feast_unexplained_norm(y - ρ * x, strong, j)
+    defect = defect / norm(x) - _feast_filter_roundoff(θ, Zne, Wne, false, scale, length(x))
+    return max(defect, zero(T)) / gap
+end
+
+# Trial vectors with an eigenvalue next to a contour node, if any. The filter amplifies
+# them so much that small traces of them dominate the images of the other vectors.
+function _feast_strong_vectors(search::_FeastSearch{T}, Y, X, ρ, ritz, res, scale) where T<:Real
+    columns = findall(v -> abs(v) > 10 * search.floor, ρ)
+    isempty(columns) && return nothing
+    block = length(search.parts)
+    first(columns) <= block && (columns = union(1:block, columns))
+    parts = map(columns) do j
+        part = j <= length(res) ? _feast_known_part(search, j, ritz, res, scale, size(X, 1)) :
+               _feast_outside_part(search, ritz[j], ρ[j], view(Y, :, j), view(X, :, j), scale)
+        max(part, _feast_residual_roundoff(T, size(X, 1)))
+    end
+    F = qr(X[:, columns])
+    return (; columns, parts, Q=Matrix(F.Q), R=UpperTriangular(F.R))
+end
+
+# Norm of a vector v, or of what the `strong` vectors leave of it plus the part of a
+# missing eigenvector that they can have, if that is less. The trial vector j belongs to v.
+function _feast_unexplained_norm(v, strong, j)
+    (strong === nothing || j in strong.columns) && return norm(v)
+    c = strong.Q' * v
+    rest = norm(v - strong.Q * c)
+    return min(norm(v), rest + dot(strong.parts, abs.(strong.R \ c)))
+end
+
+# Is there no room in the probes for an enclosed eigenvector besides those of the
+# converged pairs X, or of the `block` that they form? This needs no further sweep of these.
+function _feast_probes_explained(search::_FeastSearch{T}, X, ritz, res, scale,
+                                 block::_FeastRitzBlock{T}=_FeastRitzBlock{T}()) where T<:Real
+    N, M = size(X)
+    M == 0 && return opnorm(search.image) + search.lost < search.share
+    parts = block.parts
+    if size(block.Z, 2) == M
+        X = block.Z
+    else
+        parts = [min(one(T), _feast_inside_part(search, ritz[j], res[j], scale, N)) for j in 1:M]
+    end
+    rest = copy(search.image)
+    A = _feast_probe_coefficients!(X, rest)
+    A === nothing && return false
+    hidden = search.lost + opnorm(rest)
+    for j in 1:M
+        hidden += parts[j] * norm(view(X, :, j)) * norm(view(A, j, :))
+    end
+    return hidden < search.share
+end
+
+# Scaled residual that rounding leaves in a converged pair. The backward error
+# of a dense factorization grows about linearly with the matrix size N: pairs
+# next to an endpoint of a complex Hermitian problem stall near 0.15 N eps
+# (N = 100 to 1000), real and sparse ones well below that.
+_feast_residual_roundoff(::Type{T}, N::Integer) where T<:Real = max(8, N ÷ 4) * eps(T)
+
+# Keep convergence local when a translation or a distant eigenvalue makes the
+# spectral-relative tolerance cover the search region.
+function _feast_contour_residual_limits(tol::Real, residual_scale, Zne::AbstractVector, N::Integer)
     residual_scale === nothing && return tol, sqrt(tol)
-    return _feast_contour_residual_limits(tol, residual_scale, _feast_contour_extent(Zne)...)
+    return _feast_contour_residual_limits(tol, residual_scale, _feast_contour_extent(Zne)..., N)
 end
 
-function _feast_contour_residual_limits(tol::Real, residual_scale, interval::Tuple{Real,Real})
+function _feast_contour_residual_limits(tol::Real, residual_scale, interval::Tuple{Real,Real}, N::Integer)
     lo, hi = interval
-    return _feast_contour_residual_limits(tol, residual_scale, lo/2 + hi/2, hi/2 - lo/2)
+    return _feast_contour_residual_limits(tol, residual_scale, lo/2 + hi/2, hi/2 - lo/2, N)
 end
 
-function _feast_contour_residual_limits(tol::Real, residual_scale, center, radius)
+function _feast_contour_residual_limits(tol::Real, residual_scale, center, radius, N::Integer)
     near_tol = sqrt(tol)
-    if zero(radius) < radius < near_tol * abs(center)
-        scale = max(residual_scale, abs(center) + radius)
+    residual_scale === nothing && return tol, near_tol
+    scale = max(residual_scale, abs(center) + radius)
+    if zero(radius) < radius < near_tol * scale
         # A rounding allowance larger than the search region would let a
         # mixture of exterior eigenvectors pass as an interior eigenpair.
         relative_radius = radius / scale
-        roundoff = min(8eps(typeof(radius)), relative_radius / 32)
+        roundoff = min(_feast_residual_roundoff(typeof(radius), N), relative_radius / 32)
         local_limit = max(near_tol * relative_radius, roundoff)
         return min(tol, local_limit), min(near_tol, local_limit)
     end
     return tol, near_tol
 end
 
-"""
-    _feast_screen_spurious!(keep, Y, X, res, M, tol, lambda, Zne, Wne;
-                            half=false, filter_rank=false)
+# An outlier can make even roundoff on the spectral scale exceed the distance
+# to the boundary. Accept such a pair only if it meets the requested accuracy
+# locally or its residual fits between the Ritz value and the boundary.
+@inline function _feast_pair_converged(res, λ, limit, tol, scale, magnitude, boundary, N)
+    scale === nothing && return res <= limit
+    res <= limit || return false
+    normalization = max(abs(λ), scale)
+    attainable = _feast_residual_roundoff(typeof(res), N)
+    if boundary isa Tuple
+        lo, hi = boundary
+        distance = min(λ - lo, hi - λ)
+        # An endpoint may have been rounded after the local quotient check.
+        # Allow that precision in the separation test, without changing the
+        # measured residual or relaxing the requested convergence limit.
+        if iszero(distance)
+            return res <= max(attainable, _FEAST_ENDPOINT_ULPS * eps(typeof(res)))
+        end
+        # A pair close to an endpoint can satisfy a spectral tolerance
+        # while still mixing appreciably with the cluster on the other
+        # side. Resolve it on the scale of that separation, down to the
+        # accuracy attainable in the working precision. Eigenvalues beyond
+        # the endpoint are at least `distance` away, so a residual r leaves
+        # an error of at most r^2 / distance <= tol * distance in λ.
+        near = sqrt(tol) * (hi/2 - lo/2)
+        if distance < near
+            # A resolved interior value needs a residual smaller than its
+            # distance to the endpoint, even if a distant outlier makes
+            # that residual look negligible on the spectral scale.
+            res >= distance / normalization && return false
+            res <= max(attainable, sqrt(tol) * (distance / normalization)) || return false
+        end
+        # A residual below roundoff also needs to be small against the interval.
+        res <= attainable && res * normalization <= near && return true
+    end
+    normalization <= magnitude && return true
+    local_tol = max(tol, 8eps(typeof(res))) * (magnitude / normalization)
+    res <= local_tol && return true
+    if !(boundary isa Tuple)
+        # The same holds next to a contour.
+        _, radius = _feast_contour_extent(boundary)
+        res <= attainable && res * normalization <= sqrt(tol) * radius && return true
+        # The polygon through ellipse samples is inscribed. Its edge distance
+        # is a lower bound only for points inside that polygon.
+        _feast_inside_polygon(complex(λ), boundary) || return false
+        distance = _feast_polygon_distance(λ, boundary)
+    end
+    return res < distance / normalization
+end
 
-Classify the previous loop's in-region Ritz pairs using the contour sweep that
-has just filtered their vectors: column `j` of `Y` is `ρ(B⁻¹A) * X[:, j]`, and
-`lambda[j]` is the pair's Ritz value. `Zne`, `Wne` are the nodes and weights of
-that sweep, and `half` says whether it covered only the upper half contour
-(see [`_feast_filter_response`](@ref)).
+# Which of the first M pairs have converged? They are marked in `keep` and counted. The
+# `boundary` is that of an interval, a tuple, or a closed polygon.
+function _feast_mark_converged!(keep, res, lambda, M, tol, scale, boundary, N)
+    limit, _ = _feast_contour_residual_limits(tol, scale, boundary, N)
+    magnitude = _feast_residual_scale(boundary)
+    for j in 1:M
+        keep[j] = _feast_pair_converged(res[j], lambda[j], limit, tol, scale, magnitude, boundary, N)
+    end
+    return count(view(keep, 1:M))
+end
+
+# The same for a general solve. Next to a defective eigenvalue there can be more pairs with
+# small residuals than eigenvalues, because their vectors are nearly dependent. So a block
+# that they form needs as many directions with small `errors`. Those need not be as small,
+# since rounding errors add up along the block.
+function _feast_mark_converged!(keep, res, lambda, M, tol, scale, search::_FeastSearch, N,
+                                errors=search.errors)
+    converged = _feast_mark_converged!(keep, res, lambda, M, tol, scale, search.boundary, N)
+    converged > 0 && length(errors) == M || return converged
+    _, near_tol = _feast_contour_residual_limits(tol, scale, search.boundary, N)
+    errors[converged] <= near_tol * scale && return converged
+    keep[1:M] .= false
+    return 0
+end
+
+_feast_pairs_converged(res, lambda, M, args...) =
+    _feast_mark_converged!(Vector{Bool}(undef, M), res, lambda, M, args...) == M
+
+function _feast_interval_converged(res, lambda, M, rank, N, tol, scale, interval,
+                                   Zne, Wne, half, X, Y; offset, M0, sweeps, probes, vectors, rows)
+    _feast_pairs_converged(res, lambda, M, tol, scale, interval, N) || return false
+    rank == N && return true
+    # A partial subspace can still be refined. When spectral roundoff would
+    # obscure the whole interval, only allow for the part of the matrix that
+    # acts on this vector. For Hermitian A the column and row norms agree.
+    lo, hi = interval
+    T = eltype(res)
+    if hi/2 - lo/2 < sqrt(eps(T)) * scale
+        total = norm(rows)
+        for j in 1:M
+            λ = lambda[j]
+            distance = min(λ - lo, hi - λ)
+            iszero(distance) && continue
+            res[j] <= sqrt(tol) * (max(abs(λ), distance) / scale) && continue
+            x = view(vectors, :, j)
+            support = _feast_weighted_rows(x, rows) / norm(x) / total
+            res[j] <= _feast_residual_roundoff(T, N) * support || return false
+        end
+    end
+    M == rank && return true
+    bound = _feast_spare_bound(lambda, M, rank, Zne, Wne, half, X, Y; interval, offset, scale,
+                               sweeps, probes, room=rank < M0)
+    return _feast_interval_response_exceeds(bound, interval..., Zne, Wne, half; offset)
+end
+
+# Error that rounding leaves in the filtered image of an exact eigenvector with
+# eigenvalue λ: the backward error of the shifted solves, magnified by the slope
+# of the filter.
+function _feast_filter_roundoff(λ, Zne, Wne, half, scale, N)
+    RT = float(real(eltype(Zne)))
+    scale === nothing && return zero(RT)
+    slope = zero(RT)
+    @inbounds for e in eachindex(Zne, Wne)
+        slope += abs(Wne[e]) / abs2(Zne[e] - λ)
+    end
+    return _feast_residual_roundoff(RT, N) * max(RT(scale), RT(abs(λ))) * (half ? 2 : 1) * slope
+end
+
+# Response, as a fraction of the interval's, below which a column of the trial
+# space holds no enclosed eigenvector. At least one of the random `probes` that
+# started the search overlaps it by their share (`_feast_probe_share`) divided by √probes.
+# Every sweep amplifies that part over the rest of the column by the inverse of
+# this fraction, so after enough sweeps even a modest damping leaves no doubt.
+function _feast_weak_limit(::Type{T}, N::Integer, sweeps::Integer, probes::Integer) where T<:Real
+    p = clamp(probes, 1, _FEAST_PROBES)
+    return (_feast_probe_share(T, p, N) / sqrt(T(p)))^inv(T(max(sweeps, 1)))
+end
+
+# Part of an enclosed eigenvector that a settled exterior column can hide: less than
+# what an unlucky start leaves of it, compared with an exterior one. That matters for one
+# or two probes only.
+function _feast_settled_limit(::Type{T}, N::Integer, probes::Integer) where T<:Real
+    p = clamp(probes, 1, _FEAST_PROBES)
+    return min(T(1e-3), _feast_weak_limit(T, N, 1, p) * sqrt(T(N)) / 2p)
+end
+
+# At least one exterior direction must be weak enough for any enclosed
+# eigenvector to displace it. Other directions can be strongly amplified,
+# but must not hide a growing component. Compare the actual filtered
+# columns with the responses their Ritz values predict. `room` says that rank
+# compression has dropped a direction, which was then weaker than any of these.
+# `sweeps` counts the sweeps since the space was filled with random `probes`.
+function _feast_spare_bound(lambda, M, rank, Zne, Wne, half, X, Y;
+                            interval, offset=0, sweeps, probes, scale=nothing, room=false)
+    RT = real(eltype(X))
+    weakest = room ? zero(RT) : RT(Inf)
+    bound = zero(weakest)
+    roundoff = zero(weakest)
+    # A weak column can be discarded. A stronger one must settle first.
+    weak_limit = _feast_weak_limit(RT, size(X, 1), sweeps, probes)
+    settled_limit = _feast_settled_limit(RT, size(X, 1), probes)
+    # Real RCI retains the complex half-contour sum before adding the offset.
+    raw = half && eltype(Y) <: Complex
+    lo, hi = interval
+    ρlo = _feast_filter_value(lo, Zne, Wne, half; offset)
+    ρhi = _feast_filter_value(hi, Zne, Wne, half; offset)
+    for j in M+1:rank
+        ρ = _feast_filter_value(lambda[j], Zne, Wne, half; offset)
+        weakest = min(weakest, abs(ρ))
+        xnorm = norm(view(X, :, j))
+        xnorm > 0 || return RT(Inf)
+        gain = defect = zero(RT)
+        @inbounds for i in axes(X, 1)
+            y = raw ? real(Y[i, j]) + offset * X[i, j] : Y[i, j]
+            gain += abs2(y / xnorm)
+            defect += abs2((y - ρ * X[i, j]) / xnorm)
+        end
+        # As in the spurious-pair screen, strongly damped mixtures need
+        # never converge to individual eigenvectors. For surviving columns
+        # the defect must be small relative to the filter gap, which can be
+        # tiny when two eigenvalues straddle an endpoint.
+        error = sqrt(defect)
+        # A large spectral scale can make the roundoff estimate cover the
+        # entire filter gap. Require the measured response to be closer to
+        # the exterior value than to the endpoint, up to arithmetic error.
+        gap = abs(ρ - (lambda[j] <= lo ? ρlo : ρhi))
+        allowance = _feast_filter_roundoff(lambda[j], Zne, Wne, half, scale, size(X, 1))
+        if error <= max(32eps(RT) * abs(ρ), min(allowance, gap / 2))
+            # A resolved exterior eigenvector may be stronger than the
+            # entire interval. Charge its numerical error against the
+            # available gap, without requiring this vector to be displaceable.
+            roundoff = max(roundoff, error)
+        else
+            weak = sqrt(gain) / weak_limit
+            settled = abs(ρ) + error / settled_limit
+            bound = max(bound, min(weak, settled))
+        end
+    end
+    # That charge matters while every direction is about as strong as the
+    # interval. One that is much weaker leaves room for any enclosed eigenvector.
+    available = min(weakest + roundoff / settled_limit,
+                    weakest / _FEAST_SPURIOUS_RESPONSE)
+    return max(available, bound)
+end
+
+# A general solve is finished when all its pairs, with the vectors in the first M
+# columns of X or in a `block`, have converged and no enclosed eigenvector can be missing:
+# the subspace spans the whole space or the `search` shows it. One full of enclosed pairs is
+# finished too, but reported as too small.
+function _feast_general_converged(res, lambda, M, X, rank, M0, tol, scale, search,
+                                  block=_FeastRitzBlock{eltype(res)}())
+    N = size(X, 1)
+    _feast_pairs_converged(res, lambda, M, tol, scale, search, N, block.errors) || return false
+    (rank == N || M == M0) && return true
+    M >= search.members || return false
+    return (M >= search.needed && search.hidden + search.lost < search.share) ||
+           _feast_probes_explained(search, view(X, :, 1:M), lambda, res, scale, block)
+end
+
+"""
+    _feast_screen_spurious!(keep, Y, X, res, M, tol, lambda, Zne, Wne; interval,
+                            half=false, active=size(Y, 2), sweeps, probes)
+
+Classify the previous loop's Ritz pairs inside an `interval` using the contour
+sweep that has just filtered their vectors: column `j` of `Y` is
+`ρ(B⁻¹A) * X[:, j]`, and `lambda[j]` is the pair's Ritz value. `Zne`, `Wne` are
+the nodes and weights of that sweep, and `half` says whether it covered only the
+upper half contour (see [`_feast_filter_response`](@ref)).
 
 Converged pairs are kept. For a translated narrow contour, the convergence
 and near-convergence limits also account for the extent of the region.
 An unconverged pair whose filter
-response `‖Y[:, j]‖ / ‖X[:, j]‖` is below `_FEAST_SPURIOUS_RESPONSE` times the
+response `‖Y[:, j]‖ / ‖X[:, j]‖` is a small fraction of the
 filter's own value `|ρ(lambda[j])|` is spurious: its vector is made of
 out-of-region eigenvectors mixed so that its Rayleigh quotient falls inside the
-region. Measuring against `|ρ(lambda[j])|` keeps the test independent of how
-the filter is normalized. Nothing further filtering can do separates
-such a mixture when the out-of-region eigenvalues are damped equally, so left
-alone it blocks convergence until the loop budget runs out, and is reported as
-an eigenvalue.
+region. The fraction is `_FEAST_SPURIOUS_RESPONSE` at first and grows with the
+`sweeps`, as for any other weak column (`_feast_weak_limit`): a filter with few
+nodes may damp everything outside only moderately, but equally. Measuring
+against `|ρ(lambda[j])|` keeps the test independent of how the filter is
+normalized. Nothing further filtering can do separates such a mixture when the
+out-of-region eigenvalues are damped equally, so left alone it blocks
+convergence until the loop budget runs out, and is reported as an eigenvalue.
 
-For a non-normal pencil the one-sided (oblique) Rayleigh-Ritz can also build a
-spurious vector that contains an in-region eigenvector already represented by a
-converged pair, so its own response stays high. `filter_rank=true` then counts
-the in-region directions of the whole subspace instead
-([`_feast_filter_rank`](@ref), over the columns of `X` and `Y`): when there are
-no more of them than converged pairs, every unconverged pair is spurious.
+The `active` columns of `X` after the first `M` are the
+exterior Ritz pairs. One of them may be an enclosed eigenvector whose Ritz value
+has yet to move in, so they have to meet the same evidence as at a normal exit
+([`_feast_spare_bound`](@ref)) after `sweeps` contour sweeps.
 
 Returns the number of genuine pairs when every unconverged pair is spurious,
 so that the caller can finish with the converged ones (`keep` marks them), and
 `nothing` while some genuine pair is still converging. Kernels that integrate
 over half the contour must pass the real part of their accumulator, which is
-the filtered vector.
+the filtered vector. General solvers follow their probes instead
+([`_feast_follow_probes!`](@ref)).
 """
 function _feast_screen_spurious!(keep::AbstractVector{Bool}, Y::AbstractMatrix,
                                  X::AbstractMatrix, res::AbstractVector, M::Int,
                                  tol::Real, lambda::AbstractVector,
                                  Zne::AbstractVector, Wne::AbstractVector;
-                                 half::Bool = false, filter_rank::Bool = false,
-                                 residual_scale = nothing, boundary = nothing,
-                                 interval = nothing, offset::Real = 0)
+                                 interval::Tuple{Real,Real}, half::Bool = false,
+                                 residual_scale = nothing, offset::Real = 0,
+                                 active::Int = size(Y, 2), sweeps::Integer, probes::Integer)
     M > 0 || return nothing
+    lo, hi = interval
     nconverged = 0
-    all_weak = true
-    # Smallest filter value among the converged pairs, which are genuine
-    # in-region eigenvalues: the scale against which the subspace's filter
-    # eigenvalues are counted below.
-    ρmin = oftype(float(real(one(eltype(Zne)))), Inf)
-    # Near a node of a full contour the filter's value at a Ritz value can be
-    # many times its value in the rest of the region, and changes faster than
-    # the Ritz value of a pair that is still converging is known: such a pair
-    # responds like the region, not like the node. So the response a pair is
-    # held to is at most the region's floor. (On the half contour the Ritz
-    # values are real, where the filter has no such peaks.)
-    ρfloor = ρmin
-    floor_known = half
-    region = interval === nothing ? Zne : interval
-    tol, near_tol = _feast_contour_residual_limits(tol, residual_scale, region)
-    edge = boundary === nothing ? Zne : boundary
+    max_gain = zero(float(real(eltype(Zne))))
+    N = size(X, 1)
+    limit, near_tol = _feast_contour_residual_limits(tol, residual_scale, interval, N)
+    magnitude = _feast_residual_scale(interval)
+    limit_weak = _feast_weak_limit(typeof(max_gain), N, sweeps, probes)
+    weak = max(oftype(max_gain, _FEAST_SPURIOUS_RESPONSE), limit_weak)
     @inbounds for j in 1:M
-        ρ = _feast_filter_response(lambda[j], Zne, Wne, half; offset=offset)
-        if res[j] <= tol
-            keep[j] = true
+        keep[j] = _feast_pair_converged(res[j], lambda[j], limit, tol, residual_scale, magnitude,
+                                        interval, N)
+        if keep[j]
             nconverged += 1
-            ρmin = min(ρmin, ρ)
             continue
         end
-        keep[j] = false
-        # An approximate eigenpair can have a weak response in a nonnormal
-        # pencil. Protect pairs with small residuals on the contour's scale,
+        # Protect pairs with small residuals on the interval's scale,
         # allowing for roundoff on the scale of the eigenproblem.
         res[j] <= near_tol && return nothing
-        # A spurious pair mixes eigenvectors from outside the region, so its
+        # A spurious pair mixes eigenvectors from outside the interval, so its
         # residual ‖A x - λ B x‖ / ‖B x‖ is at least the distance from λ to the
-        # nearest of them, hence to the region's boundary. A smaller residual
-        # means an eigenvalue nearby inside the region (Bauer-Fike for a
-        # normal pencil); for a non-normal one such a pair can sit on an
-        # in-region invariant subspace that has more eigenvalues than subspace
-        # columns, and its response says nothing. `residual_scale` is the
-        # σ that `res` was divided by (with max(|λ|, σ)); `boundary` samples
-        # the region's boundary (see `_feast_region_boundary`).
+        # nearest of them, hence to the nearer endpoint. A smaller residual means
+        # an eigenvalue nearby inside the interval. `residual_scale` is the
+        # σ that `res` was divided by (with max(|λ|, σ)).
         if residual_scale !== nothing
             absres = res[j] * max(abs(lambda[j]), residual_scale)
-            distance = interval === nothing ? _feast_polygon_distance(lambda[j], edge) :
-                       min(lambda[j] - first(interval), last(interval) - lambda[j])
-            absres < distance && return nothing
+            absres < min(lambda[j] - lo, hi - lambda[j]) && return nothing
         end
-        all_weak || continue
+        ρ = _feast_filter_response(lambda[j], Zne, Wne, half; offset=offset)
         xnorm = norm(view(X, :, j))
         ynorm = norm(view(Y, :, j))
-        all_weak = xnorm > zero(xnorm) &&
-                   ynorm < _FEAST_SPURIOUS_RESPONSE * min(ρ, ρfloor) * xnorm
-        if all_weak && !floor_known
-            # The floor can only lower the threshold. Sample the boundary
-            # only if a pair could actually be discarded by this test.
-            ρfloor = if boundary === nothing
-                center, _ = _feast_contour_extent(Zne)
-                oftype(ρmin, _FEAST_INREGION_RESPONSE *
-                             _feast_filter_response(center, Zne, Wne, false; offset=offset))
-            else
-                oftype(ρmin, _feast_filter_floor(boundary, Zne, Wne, false; offset=offset))
-            end
-            floor_known = true
-            all_weak = ynorm < _FEAST_SPURIOUS_RESPONSE * min(ρ, ρfloor) * xnorm
-        end
+        xnorm > zero(xnorm) && ynorm < weak * ρ * xnorm || return nothing
+        max_gain = max(max_gain, ynorm / xnorm)
     end
     nconverged == M && return nothing
-    if nconverged == 0 && interval !== nothing
-        lo, hi = interval
-        hi/2 - lo/2 <= 8eps(abs(lo/2 + hi/2)) && return nothing
-    end
-    all_weak && return nconverged
-    # A pair with a strong response is either still converging or, for a
-    # non-normal pencil, an oblique mixture that reuses a converged direction.
-    # With nothing converged there is nothing to reuse, and a subspace with any
-    # in-region direction could not pass the count, so skip it.
-    nconverged > 0 && filter_rank &&
-        _feast_filter_rank(Y, X; scale=ρmin) <= nconverged && return nconverged
-    return nothing
+    nconverged == 0 && hi/2 - lo/2 <= 8eps(abs(lo/2 + hi/2)) && return nothing
+    # The weak pairs leave room for any enclosed eigenvector.
+    bound = max(max_gain / limit_weak,
+                _feast_spare_bound(lambda, M, active, Zne, Wne, half, X, Y; interval, offset, sweeps,
+                                   probes, scale=residual_scale, room=true))
+    return _feast_interval_response_exceeds(bound, interval..., Zne, Wne, half; offset) ?
+           nconverged : nothing
 end
-
-# A Ritz value whose filter value is below this fraction of the filter's value
-# at the region's center lies where the filter has already removed everything:
-# no in-region eigenvector could have been outweighed by eigenvectors there.
-const _FEAST_EMPTY_FAR_RESPONSE = 1e-3
-# The smallest filter value inside the region, relative to its value at the
-# centre: 1/2, reached on the boundary, for every circle and ellipse rule
-# (Gauss and trapezoidal, 4 to 32 nodes). A genuine in-region eigenpair
-# responds at least this strongly wherever it sits. Polygon corners go lower
-# (about 1/4 at a right angle); see `_feast_filter_floor`, which measures it.
-const _FEAST_INREGION_RESPONSE = 0.5
 
 """
     _feast_region_looks_empty(ritz, center, radius, Zne, Wne, half, prev_dist;
-                              real_spectrum=true, nearest_residual=nothing, tol=0)
+                              filtered_ratio, trial, filtered, sweeps, probes)
 
-Decide what a Rayleigh-Ritz step that put no Ritz value inside the region
+Decide what a Rayleigh-Ritz step that put no Ritz value inside an interval
 means. `ritz` holds all of its Ritz values, `center` and `radius` describe the
-region, and `prev_dist` is the distance returned by the previous call if the
+interval, and `prev_dist` is the distance returned by the previous call if the
 loop before this one also found nothing (negative otherwise).
 
-An empty Ritz set does not by itself show that the region is empty: when
-eigenvalues crowd the boundary from outside and the subspace is small, the
-first few subspaces are dominated by them and an enclosed eigenvalue appears
-only after further filtering. Two things do settle it:
+A complete trial basis covers every eigenvalue. A partial
+basis must show a weaker response in every trial column (at most `filtered_ratio`) than
+the filter has anywhere in the interval, so weak that an enclosed eigenvector would have
+emerged within the `sweeps` made since the start with random `probes`
+(`_feast_weak_limit`). Failing that, the nearest exterior Ritz value must have settled.
+Then compare the filter images in `filtered` with
+the predicted responses of the columns of `trial`. This allows a slowly
+growing enclosed direction to emerge even when the Ritz values barely move.
 
-- the filter is negligible (`_FEAST_EMPTY_FAR_RESPONSE`) everywhere at least as
-  far from the center as the nearest Ritz value, so nothing near the boundary
-  is competing. On the real axis the bound is sampled
-  ([`_feast_filter_tail_bound`](@ref)), not read off at the Ritz value itself:
-  Zolotarev and custom filters ripple outside the region and can vanish at an
-  isolated point. For a complex spectrum the Ritz values themselves must all
-  be in the negligible zone, and the nearest pair must also be a converged
-  eigenpair; or
-- the nearest Ritz value has stopped moving between two consecutive loops, so
-  the subspace has converged onto out-of-region eigenvectors. For a
-  non-Hermitian pencil (`real_spectrum=false`) that also needs the nearest pair
-  to be a converged eigenpair (`nearest_residual(i)` for its index `i` in `ritz`
-  at most `tol`, or the eps/ρ accuracy of a subspace the filter damped by ρ):
-  with more eigenvalues inside than subspace columns the filter is
-  close to the identity on the in-region eigenspace, the subspace can stall on
-  a non-invariant part of it, and oblique Ritz values of such a subspace may
-  lie outside the region and stay put.
-
-Returns `(empty, dist)`; when `empty` is false the caller should filter again
-and pass `dist` back in.
+Returns `(empty, dist)`. Pass `dist` into the next sweep if refinement continues.
 """
-function _feast_region_looks_empty(ritz::AbstractVector, center::Number, radius::Real,
+function _feast_region_looks_empty(ritz::AbstractVector, center::Real, radius::Real,
                                    Zne::AbstractVector, Wne::AbstractVector,
                                    half::Bool, prev_dist::Real;
-                                   real_spectrum::Bool = true,
-                                   nearest_residual = nothing, tol::Real = 0,
-                                   filtered_ratio = nothing, offset::Real = 0,
-                                   boundary = nothing)
+                                   filtered_ratio, trial, filtered, offset::Real = 0,
+                                   complete_subspace::Bool = false, scale = nothing,
+                                   sweeps::Integer, probes::Integer, room::Bool = false)
     RT = typeof(float(radius))
     isempty(ritz) && return true, -one(RT)
     dist = RT(Inf)
-    inear = 0
-    @inbounds for (i, v) in enumerate(ritz)
+    for v in ritz
         d = RT(abs(v - center))
-        d < dist && ((dist, inear) = (d, i))
+        d < dist && (dist = d)
     end
     isfinite(dist) || return true, -one(RT)
     # An exterior Ritz value within rounding distance of the interval is
     # inconclusive even when repeated projection rounds to the same value.
     rounding = 8eps(RT(abs(center)))
-    if real_spectrum && radius <= rounding && dist <= radius + rounding
-        return false, dist
-    end
-    ρcenter = _feast_filter_response(center, Zne, Wne, half; offset=offset)
-    # `filtered_ratio` is ‖ρ(B⁻¹A) X‖ / ‖X‖ for the sweep's input X, passed once
-    # X has itself been filtered: any in-region content then dominates X and
-    # keeps the ratio near the filter's in-region value, so a negligible ratio
-    # means the region holds nothing, wherever the Ritz values are.
-    filtered_ratio !== nothing && filtered_ratio < _FEAST_EMPTY_FAR_RESPONSE * ρcenter &&
+    radius <= rounding && dist <= radius + rounding && return false, dist
+    complete_subspace && return true, dist
+    # Even a well-filtered first subspace can have only exterior Ritz
+    # values when an enclosed eigenvector has very small B-norm.
+    exceeds(bound) = _feast_interval_response_exceeds(bound, center - radius, center + radius,
+                                                      Zne, Wne, half; offset)
+    exceeds(filtered_ratio / _feast_weak_limit(RT, size(trial, 1), sweeps, probes)) &&
         return true, dist
-    # How strongly the filter keeps what the subspace holds. On the real axis
-    # the sampled tail bound covers everything beyond the nearest Ritz value;
-    # a complex spectrum can sit in any direction, and sampling whole circles
-    # there is too pessimistic (Gauss nodes leave the filter largest near the
-    # axis), so the Ritz values themselves are used: all of them must be in
-    # the negligible zone.
-    reach = real_spectrum ?
-        _feast_filter_tail_bound(center, dist, Zne, Wne, half; real_spectrum=true, offset=offset) :
-        maximum(v -> isfinite(v) ? RT(_feast_filter_response(v, Zne, Wne, half; offset=offset)) : zero(RT), ritz)
-    # Pair i as an eigenpair: a subspace the filter has damped by ρ is only
-    # known to about eps/ρ, since the contour sum that produced it cancelled
-    # terms that much larger. (`nearest_residual` gives any pair's residual.)
-    # Its variables are declared local: a name it shares with this function
-    # would otherwise be the same variable, overwritten by every call.
-    function converged(i)
-        nearest_residual === nothing && return true
-        local ρi = RT(_feast_filter_response(ritz[i], Zne, Wne, half; offset=offset))
-        local accuracy = ρi > zero(RT) ? 10 * eps(RT) * ρcenter / ρi : RT(Inf)
-        return nearest_residual(i) <= max(tol, accuracy)
-    end
-    nearest_converged() = converged(inear)
-    # For a non-Hermitian pencil the Ritz values alone prove nothing: oblique
-    # Ritz values of an in-region subspace can sit far outside the region.
-    # A filter with a constant term (Zolotarev) keeps an offset-weighted copy
-    # of the trial block; when the spectrum spans many orders of magnitude,
-    # the first Ritz values are dragged towards its far end however small that
-    # weight, so they are read only once a second sweep has squared it.
-    first_look = iszero(offset) || prev_dist >= zero(prev_dist)
-    reach < _FEAST_EMPTY_FAR_RESPONSE * ρcenter && first_look &&
-        (real_spectrum || nearest_converged()) && return true, dist
-    settled = prev_dist >= zero(prev_dist) && abs(dist - prev_dist) <= sqrt(eps(RT)) * radius
-    # A settled subspace shows the region empty only if an in-region
-    # eigenvector would have displaced one of its pairs: some converged pair
-    # must be amplified less than the filter's floor in the region (`boundary`,
-    # see `_feast_filter_floor`; without it, a quarter of the central value).
-    # Then an in-region component would have grown against that pair at every
-    # sweep, and could not have fallen to what a converged residual allows. An
-    # unconverged pair proves nothing: its Ritz value is wherever the oblique
-    # projection put it this sweep. On the real axis the filter is below the
-    # floor everywhere outside, but off it an eigenvalue just outside, near a
-    # node, can be amplified far more than the region itself; a subspace with
-    # too few columns then settles on such pairs whatever the region holds.
-    # The same holds for the subspace as a whole: if the last sweep kept less
-    # of it than the floor (`filtered_ratio`), some direction of it is weaker
-    # than any in-region eigenvector, which would have taken its place.
-    if settled && !real_spectrum
-        ρfloor = boundary === nothing ? RT(_FEAST_INREGION_RESPONSE / 2) * ρcenter :
-                 RT(_feast_filter_floor(boundary, Zne, Wne, half; offset=offset))
-        displaced = filtered_ratio !== nothing && filtered_ratio < ρfloor
-        for i in eachindex(ritz)
-            displaced && break
-            isfinite(ritz[i]) || continue
-            RT(_feast_filter_response(ritz[i], Zne, Wne, half; offset=offset)) < ρfloor || continue
-            converged(i) && (displaced = true; break)
-        end
-        displaced || return false, dist
-    end
-    return settled && nearest_converged(), dist
+    prev_dist >= zero(prev_dist) && abs(dist - prev_dist) <= sqrt(eps(RT)) * radius ||
+        return false, dist
+    # A clustered exterior spectrum can barely move the nearest
+    # Ritz value while an interior component is still growing.
+    # Require the same evidence as for a nonempty interval.
+    interval = (center - radius, center + radius)
+    gain = max(filtered_ratio, _feast_spare_bound(ritz, 0, length(ritz), Zne, Wne, half,
+                                                  trial, filtered; interval, offset, sweeps,
+                                                  probes, scale, room))
+    return exceeds(gain), dist
 end
 
-"""
-    _feast_filter_tail_bound(center, dist, Zne, Wne, half; real_spectrum=true)
-
-Largest filter magnitude `|ρ(λ)|` found by sampling points at distance `dist`
-to `10⁴ dist` from `center`: on the real axis on both sides for a real
-spectrum, on circles otherwise. The built-in Gauss and trapezoidal filters
-decay monotonically away from the region, but Zolotarev and user contours
-ripple, so the value at one point says little about the values beyond it.
-"""
-function _feast_filter_tail_bound(center::Number, dist::Real, Zne::AbstractVector,
-                                  Wne::AbstractVector, half::Bool;
-                                  real_spectrum::Bool = true, offset::Real = 0)
-    RT = typeof(float(dist))
-    dist > zero(RT) || return _feast_filter_response(center, Zne, Wne, half; offset=offset)
-    bound = zero(RT)
-    nradii = 32
-    nangles = real_spectrum ? 2 : 16
-    for k in 0:(nradii - 1)
-        d = dist * exp(RT(log(1e4)) * k / (nradii - 1))
-        for m in 0:(nangles - 1)
-            direction = real_spectrum ? (m == 0 ? one(RT) : -one(RT)) : cis(RT(2π) * m / nangles)
-            bound = max(bound, RT(_feast_filter_response(center + d * direction, Zne, Wne, half;
-                                                         offset=offset)))
-        end
+# The filter's values along the closed polygon `boundary` (see `_feast_region_boundary`),
+# at 1024 points at least. On a long edge the lowest ones are next to the corners, so the
+# points crowd there. Some more of them close in on the lowest one.
+function _feast_edge_values(boundary::AbstractVector{Complex{T}}, Zne::AbstractVector, Wne::AbstractVector) where T<:Real
+    n = length(boundary)
+    n == 0 && return eltype(Zne)[]
+    m = cld(1024, n)
+    function value(s)
+        s = mod(s, n)
+        i = min(floor(Int, s), n - 1)
+        from, to = boundary[i + 1], boundary[mod1(i + 2, n)]
+        return _feast_filter_value(from + T((1 - cospi(s - i)) / 2) * (to - from), Zne, Wne, false; offset=0)
     end
-    return bound
+    values = eltype(Zne)[value(k / m) for k in 0:(n * m - 1)]
+    lowest = (argmin(_feast_modulus.(values)) - 1) / m
+    for step in (1 / 8m, 1 / 64m, 1 / 512m)
+        nearby = [lowest + k * step for k in -7:7]
+        found = value.(nearby)
+        append!(values, found)
+        lowest = nearby[argmin(_feast_modulus.(found))]
+    end
+    return values
 end
 
-# Scaled residual of one Ritz pair (λ, x), for the empty-region test of the
-# non-Hermitian drivers; `apply_A!(y, x)` and `apply_B!(y, x)` are their matvecs.
-function _feast_pair_residual(apply_A!, apply_B!, x::AbstractVector, λ, scale)
-    Ax = similar(x)
-    Bx = similar(x)
-    apply_A!(Ax, x)
-    apply_B!(Bx, x)
-    return _feast_scaled_residual(Ax .- λ .* Bx, Bx, λ, scale)
-end
+# Next to a node the filter's modulus is large. Count one on the boundary as 1.
+_feast_modulus(v::Complex) = isfinite(v) ? abs(v) : one(real(v))
 
 # A lower bound for the filter's modulus inside the region, which every
 # in-region eigenvector is amplified by at least. The filter is analytic inside
 # the contour and has no zeros there, so its smallest modulus is on the
-# boundary: sampled on `boundary` (see `_feast_region_boundary`) and along each
-# of its edges, with a 10% margin for what falls between samples. About half
-# the central value for the built-in circles and ellipses, lower at the
-# corners of a polygon.
-function _feast_filter_floor(boundary::AbstractVector, Zne::AbstractVector,
-                             Wne::AbstractVector, half::Bool; offset::Real = 0)
-    RT = float(real(eltype(Zne)))
-    floor = RT(Inf)
-    n = length(boundary)
-    @inbounds for i in 1:n
-        a = boundary[i]
-        b = boundary[i == n ? 1 : i + 1]
-        for t in (0, 1, 2, 3)
-            z = a + (t / 4) * (b - a)
-            floor = min(floor, RT(_feast_filter_response(z, Zne, Wne, half; offset=offset)))
-        end
-    end
-    return RT(0.9) * floor
-end
+# boundary: that of its values there, with a 2% margin for what falls between
+# samples. About half the central value for the built-in circles and ellipses,
+# lower at the corners of a polygon.
+_feast_filter_floor(edge::AbstractVector{Complex{T}}) where T<:Real =
+    T(0.98) * minimum(_feast_modulus, edge; init=T(Inf))
+_feast_filter_floor(boundary::AbstractVector, Zne::AbstractVector, Wne::AbstractVector) =
+    _feast_filter_floor(_feast_edge_values(boundary, Zne, Wne))
 
 # Center and radius of a closed contour, for kernels whose region is described
 # by its nodes rather than by an interval.
@@ -1404,6 +1791,25 @@ function _feast_contour_extent(Zne::AbstractVector{Complex{T}}) where T<:Real
     isempty(Zne) && return zero(Complex{T}), zero(T)
     center = sum(Zne) / length(Zne)
     return center, maximum(z -> abs(z - center), Zne)
+end
+
+# Return (accept, add_probes, checked) for the RCI and sparse kernels.
+# A caller's seed can have zero overlap with an enclosed direction. Retain
+# its converged pairs and fill the unused columns with independent probes.
+# On their first sweep, even a large filter gain on a missing eigenvector
+# can look small because a random probe's overlap scales as 1/sqrt(N).
+# Measure surviving spare directions again on the resulting Ritz vectors.
+function _feast_seed_check(checked, seed_M, converged, M, rank, M0, N)
+    (checked || rank == N) && return converged, false, true
+    seed_M > 0 && return converged && M == rank, false, true
+    M == M0 && return converged, false, false
+    return false, converged, false
+end
+
+function _feast_seed_check!(state, converged, M, M0, N)
+    accept, refill, state.checked_subspace = _feast_seed_check(
+        state.checked_subspace, state.seed_M, converged, M, state.rank, M0, N)
+    return accept, refill
 end
 
 # Retain the latest Ritz pairs, including unresolved candidates. If the check
@@ -1493,15 +1899,14 @@ end
 # complex-symmetric ones -- whose one-dimensional Rayleigh quotient xᵀAx / xᵀx
 # is 0/0 at such an eigenvector -- stopped converging. When the in-region Ritz
 # vectors are this close to dependent, the next sweep filters an orthonormal
-# basis Z of their span instead; the Ritz vectors are kept, with X = Z * R, for
-# the tests that read them.
+# basis of their span instead (`_FeastRitzBlock`); the Ritz vectors are kept for the
+# result.
 _feast_ritz_dependence_tol(::Type{T}) where T<:Real = eps(T)^(one(T) / 4)
 
 # Whether vectors of unit norm with Gram matrix G (M×M, overwritten) are within
 # `_feast_ritz_dependence_tol` of dependent. The Cholesky factor's diagonal is
 # the |R_jj| of their QR factorization; through the Gram matrix it is accurate
-# to about sqrt(eps), well below the threshold. Allocation-free, since it runs
-# every refinement loop.
+# to about sqrt(eps), well below the threshold.
 function _feast_gram_dependent!(G::AbstractMatrix{CT}) where CT<:Complex
     M = size(G, 1)
     _, info = LinearAlgebra.LAPACK.potrf!('U', G)
@@ -1513,48 +1918,95 @@ function _feast_gram_dependent!(G::AbstractMatrix{CT}) where CT<:Complex
     return false
 end
 
-# For the solvers that run their own refinement loop: if the leading `M`
-# columns of `Q_basis` -- the in-region Ritz vectors, of unit norm -- are nearly
-# dependent, copy the `active` Ritz vectors to `Xr`, the triangular factor to
-# `Rin`, and replace the block by an orthonormal basis of its span. Returns the
-# size of the block replaced, or 0 if `Q_basis` was left as it was.
-function _feast_orthonormal_ritz_block!(Q_basis::AbstractMatrix{CT},
-                                        Xr::AbstractMatrix{CT},
-                                        Rin::AbstractMatrix{CT},
-                                        M::Int, active::Int) where CT<:Complex
-    M >= 2 || return 0
-    X = view(Q_basis, :, 1:M)
-    G = view(Rin, 1:M, 1:M)
-    mul!(G, adjoint(X), X)
-    _feast_gram_dependent!(G) || return 0
-    F = qr(X)
-    copyto!(view(Xr, :, 1:active), view(Q_basis, :, 1:active))
-    R = view(Rin, 1:M, 1:M)
-    fill!(R, zero(CT))
-    @inbounds for j in 1:M, i in 1:j
-        R[i, j] = F.R[i, j]
+# Orthonormal basis W, in the reduced space, of the Ritz vectors `inside` the region if
+# they are nearly dependent, and nothing otherwise. The reduced pencil (A, B) has the
+# eigenvalues λ with the eigenvectors V. Such vectors determine their span only to
+# about eps times their conditioning; a Schur form gives it to working precision.
+# Returned with it is the upper triangular S for which A*W = B*W*S.
+function _feast_dependent_ritz_basis(A, B, λ, V, inside)
+    members = findall(inside, λ)
+    M = length(members)
+    M < 2 && return nothing
+    X = V[:, members]
+    foreach(normalize!, eachcol(X))
+    G = X' * X
+    all(isfinite, G) && _feast_gram_dependent!(G) || return nothing
+    try
+        F = schur(A, B)
+        chosen = map((α, β) -> !iszero(β) && inside(α / β), F.α, F.β)
+        if count(chosen) == M
+            ordschur!(F, chosen)
+            return F.Z[:, 1:M], triu(UpperTriangular(F.T[1:M, 1:M]) \ F.S[1:M, 1:M])
+        end
+    catch err
+        _feast_is_interrupt(err) && rethrow()
+        @debug "No Schur basis of the nearly dependent Ritz vectors" exception=err
     end
-    Z = view(Q_basis, :, 1:M)
-    fill!(Z, zero(CT))
-    @inbounds for i in 1:M
-        Z[i, i] = one(CT)
-    end
-    lmul!(F.Q, Z)
-    return M
+    W = Matrix(qr(X).Q)
+    F = schur((B * W) \ (A * W))
+    return W * F.Z, F.T
 end
 
-# After a sweep: the filtered images of the previous loop's Ritz vectors and the
-# vectors themselves. `Q_proj` holds the filtered image of `Q_basis`; with a
-# block of `k` orthonormalized columns (see `_feast_orthonormal_ritz_block!`),
-# the images of the Ritz vectors are Q_proj * R on that block, written to `Ybuf`.
-function _feast_ritz_images(Q_proj::AbstractMatrix, Q_basis::AbstractMatrix,
-                            Xr::AbstractMatrix, Rin::AbstractMatrix, k::Int,
-                            active::Int, Ybuf::AbstractMatrix)
-    k == 0 && return view(Q_proj, :, 1:active), view(Q_basis, :, 1:active)
-    Yr = view(Ybuf, :, 1:active)
-    copyto!(view(Yr, :, (k + 1):active), view(Q_proj, :, (k + 1):active))
-    mul!(view(Yr, :, 1:k), view(Q_proj, :, 1:k), view(Rin, 1:k, 1:k))
-    return Yr, view(Xr, :, 1:active)
+"""
+    _feast_judge_block(search, Z, S, AZ, BZ) -> _FeastRitzBlock
+
+Find out how much of an enclosed eigenvector that is missing the vectors of an
+orthonormal basis `Z` can have. It spans the pairs inside, whose Ritz values are the
+diagonal of the upper triangular `S`.
+
+The left eigenvector `w` of such an eigenvector, with the eigenvalue `λ`, satisfies
+`wᴴB⁻¹(AZ - BZ*S) = wᴴZ(λ - S)`. The residual in parentheses therefore bounds `wᴴZ`
+unless `λ` is a Ritz value. As for a single pair (`_feast_inside_part`), no enclosed eigenvalue
+is taken to be closer to one than radius / 4. The residuals of the pairs themselves say
+much less if their vectors are nearly dependent: these can all be accurate although the
+small differences between them are not.
+
+`Z` is rotated so that vectors with little of `w` are separated from the others.
+"""
+function _feast_judge_block(search::_FeastSearch{T}, Z, S, AZ, BZ) where T<:Real
+    residual = qr!(AZ - BZ * S).R
+    smallest = minimum(svdvals(BZ))
+    errors = reverse(svdvals(residual)) ./ smallest
+    # The bound is largest where λ is closest to a Ritz value. A few of them stand for all.
+    distance = search.radius / 4
+    ritz = diag(S)
+    centers = Complex{T}[]
+    responses = Matrix{Complex{T}}[]
+    for θ in ritz
+        length(centers) < 8 && all(c -> abs(θ - c) > distance / 2, centers) || continue
+        push!(centers, θ)
+        for m in 1:8
+            λ = θ + distance * cispi(T(m) / 4)
+            all(ϑ -> abs(λ - ϑ) > distance / 4, ritz) || continue
+            push!(responses, residual / UpperTriangular(λ * I - S))
+        end
+    end
+    unknown = _FeastRitzBlock{T}(Z, S, errors, ones(T, size(Z, 2)))
+    isempty(responses) && return unknown
+    V = eigen(Hermitian(sum(K -> K' * K, responses))).vectors
+    parts = [maximum(K -> norm(K * v), responses) for v in eachcol(V)] ./ smallest
+    all(isfinite, parts) || return unknown
+    return _FeastRitzBlock{T}(Z * V, S, errors, min.(parts, one(T)))
+end
+
+# The block of the Ritz vectors inside for a projection onto the orthonormal basis Q
+# with the products AQ and BQ, which gave the reduced pencil (Ared, Bred).
+function _feast_ritz_block(search::_FeastSearch{T}, Q, AQ, BQ, Ared, Bred, λ, V, inside) where T<:Real
+    basis = _feast_dependent_ritz_basis(Ared, Bred, λ, V, inside)
+    basis === nothing && return _FeastRitzBlock{T}()
+    W, S = basis
+    return _feast_judge_block(search, Q * W, S, AQ * W, BQ * W)
+end
+
+# Sweep the `block` instead of the M Ritz vectors inside, the first of the `active` columns
+# of Q_basis, which are kept in Xr. Returns whether there is such a block.
+function _feast_sweep_block!(search::_FeastSearch, Q_basis, Xr, block, M, active)
+    M > 0 && size(block.Z, 2) == M || return false
+    copyto!(view(Xr, :, 1:active), view(Q_basis, :, 1:active))
+    copyto!(view(Q_basis, :, 1:M), block.Z)
+    search.parts, search.errors = block.parts, block.errors
+    search.mix = block.Z' * view(Xr, :, 1:M)
+    return true
 end
 
 # Without a search region to measure against, fall back to the largest Ritz
@@ -1579,14 +2031,15 @@ function feast_residual!(A::AbstractMatrix{T}, B::AbstractMatrix{T},
     return feast_residual!(A, B, lambda, q, res, M, Aq, Bq, residual; scale=scale)
 end
 
-function feast_residual!(A::AbstractMatrix{T}, B::AbstractMatrix{T},
+function feast_residual!(A::AbstractMatrix{T}, B::Union{AbstractMatrix{T},Nothing},
                         lambda::Vector{T}, q::Matrix{T}, res::Vector{T},
                         M::Int, Aq::AbstractVector{T}, Bq::AbstractVector{T},
-                        residual::AbstractVector{T}; scale = nothing) where T<:Real
+                        residual::AbstractVector{T}; scale = nothing,
+                        interval = nothing) where T<:Real
     N = size(A, 1)
     @boundscheck begin
         size(A, 2) == N || throw(DimensionMismatch("A must be square"))
-        size(B) == size(A) || throw(DimensionMismatch("A and B must have the same size"))
+        B === nothing || size(B) == size(A) || throw(DimensionMismatch("A and B must have the same size"))
         size(q, 1) == N || throw(DimensionMismatch("q row count must match A"))
         length(lambda) >= M || throw(BoundsError(lambda, M))
         length(res) >= M || throw(BoundsError(res, M))
@@ -1600,8 +2053,9 @@ function feast_residual!(A::AbstractMatrix{T}, B::AbstractMatrix{T},
         # Relative residual, independent of the scaling of the pencil and q.
         qj = view(q, :, j)
         mul!(Aq, A, qj)
-        mul!(Bq, B, qj)
-        λ = lambda[j]
+        B === nothing ? copyto!(Bq, qj) : mul!(Bq, B, qj)
+        λ = _feast_interval_quotient(lambda[j], qj, Aq, Bq, interval, scale)
+        interval !== nothing && (lambda[j] = λ)
         @inbounds @simd for i in 1:N
             residual[i] = Aq[i] - λ * Bq[i]
         end

@@ -1,22 +1,18 @@
 # MPI sparse FeastKit
-function mpi_feast_scsrgv!(A::SparseMatrixCSC{T,Int}, B::SparseMatrixCSC{T,Int},
+function mpi_feast_scsrgv!(A::SparseMatrixCSC{T,Int}, B::Union{SparseMatrixCSC{T,Int},Nothing},
                           Emin::T, Emax::T, M0::Int, fpm::Vector{Int};
                           comm::MPI.Comm = MPI.COMM_WORLD,
                           root::Int = 0) where T<:Real
-    # MPI parallel sparse real-symmetric generalized FEAST. Same corrected
-    # algorithm as mpi_feast_sygv! (cached per-rank sparse factorizations,
-    # Allreduce'd complex filtered subspace, QR-compressed Hermitian Rayleigh-Ritz).
-    # The old moment-based path returned wrong eigenpairs for oversized M0.
+    return _mpi_real_solve(A, B, Emin, Emax, M0, fpm, comm, root; initialize=false)
+end
+
+# Reduce the filtered block to the root for the sparse Rayleigh-Ritz step.
+function _mpi_feast_sparse!(A::SparseMatrixCSC{T,Int}, B, Emin, Emax, M0, fpm, comm, root) where T
     rank = MPI.Comm_rank(comm)
     nprocs = MPI.Comm_size(comm)
-    N = Base.size(A, 1)
-    size(A, 2) == N || throw(ArgumentError("Matrix A must be square"))
-    size(B) == (N, N) || throw(ArgumentError("Matrix B must match size of A"))
-    check_feast_srci_input(N, M0, Emin, Emax, fpm)
-    # Resolve the defaults on every rank before anything reads fpm: building
-    # the contour fills them in on root alone (see mpi_feast_sygv!).
-    feastdefault!(fpm)
-    fpm[42] == 1 && throw(ArgumentError("mixed_precision requires the serial dense solver"))
+    N = size(A, 1)
+    # Only the root prints the summary that fpm[1] asks for.
+    report(result) = rank == root ? _feast_report(result, fpm, N, M0, Emin, Emax) : result
 
     contour, custom = _mpi_contour(T,fpm,Emin,Emax,root,comm)
     offset = _feast_filter_offset(T, fpm, custom)
@@ -33,43 +29,43 @@ function mpi_feast_scsrgv!(A::SparseMatrixCSC{T,Int}, B::SparseMatrixCSC{T,Int},
 
     # Real trial basis, filtered subspace and reduced pencil, as in
     # mpi_feast_sygv!; only the shifted solves are complex.
-    Q = Matrix{T}(undef, N, M0)
-    _feast_seeded_subspace!(Q)
-    MPI.Bcast!(Q, root, comm)
+    Q = _mpi_trial_subspace(T, N, M0, root, comm)
     active_dim = M0
 
     # Cache local shifts only when requested; otherwise factor them on demand.
     local_factors = _mpi_factorize_contour(A,B,mpi_state.local_Zne,comm;store=fpm[10]==1)
-    local_factors === nothing && return FeastResult{T,T}(T[],zeros(T,N,0),0,T[],
-        Int(Feast_ERROR_LAPACK),T(Inf),0)
-    B_is_identity = (B == I)   # standard problem: skip the per-loop identity matmuls
-    # Every rank measures on the same broadcast basis; root's value is used.
-    res_scale = _mpi_residual_floor(A, B_is_identity ? nothing : B, Q,
-                                    _feast_residual_scale(Emin, Emax), root, comm)
-    res_scale === nothing && return FeastResult{T,T}(T[],zeros(T,N,0),0,T[],
-        Int(Feast_ERROR_LAPACK),T(Inf),0)
-    convergence_tol, _ = _feast_contour_residual_limits(eps_tolerance, res_scale, (Emin, Emax))
+    local_factors === nothing && return report(FeastResult{T,T}(T[],zeros(T,N,0),0,T[],
+        Int(Feast_ERROR_LAPACK),T(Inf),0))
+    # Only the root needs the row norms for its endpoint tests.
+    Q_filtered = similar(Q)
+    BQm = similar(Q)
+    rows = rank == root ? T[] : nothing
+    res_scale, B_is_identity = _mpi_residual_floor(A, B, Q,
+                                    _feast_residual_scale(Emin, Emax), root, comm;
+                                    work=(Q_filtered, BQm), rows, share_rows=false)
+    res_scale === nothing && return report(FeastResult{T,T}(T[],zeros(T,N,0),0,T[],
+        Int(Feast_ERROR_LAPACK),T(Inf),0))
 
     Q_proj_local = Matrix{Complex{T}}(undef, N, M0)   # this rank's resolvent sum
-    Q_filtered = Matrix{T}(undef, N, M0)              # its real part, summed on root
-    rhs = Matrix{Complex{T}}(undef, N, M0)            # B*Q for the shifted solves
     # UMFPACK factors are always ComplexF64 (it promotes Float32 inputs), so the
     # in-place solve buffer must match that eltype, not Complex{T}.
     Y_loop = Matrix{Complex{promote_type(T, Float64)}}(undef, N, M0)
-    q_basis = Matrix{T}(undef, N, M0)
-    AQ = Matrix{T}(undef, N, M0)
-    BQm = Matrix{T}(undef, N, M0)
-    Sq = Matrix{T}(undef, M0, M0)   # Qᵀ A Q
-    Aq = Matrix{T}(undef, M0, M0)   # Qᵀ B Q
+    rhs = similar(Y_loop)
     lambda = zeros(T, M0)
     q = zeros(T, N, M0)
     res = zeros(T, M0)
-    lambda_tmp = similar(lambda)
-    perm = Vector{Int}(undef, M0)
-    q_tmp = similar(q)
-    residual_Aq = Vector{T}(undef, N)
-    residual_Bq = Vector{T}(undef, N)
-    residual = Vector{T}(undef, N)
+    if rank == root
+        q_basis = similar(Q)
+        AQ = similar(Q)
+        Sq = Matrix{T}(undef, M0, M0)   # Qᵀ A Q
+        Aq = Matrix{T}(undef, M0, M0)   # Qᵀ B Q
+        lambda_tmp = similar(lambda)
+        perm = Vector{Int}(undef, M0)
+        q_tmp = similar(q)
+        residual_Aq = Vector{T}(undef, N)
+        residual_Bq = Vector{T}(undef, N)
+        residual = Vector{T}(undef, N)
+    end
 
     epsout = T(Inf)
     info_code = Int(Feast_SUCCESS)
@@ -94,8 +90,7 @@ function mpi_feast_scsrgv!(A::SparseMatrixCSC{T,Int}, B::SparseMatrixCSC{T,Int},
         Yv = view(Y_loop, :, 1:active_dim)
         success = try
             # B*Q in real arithmetic, widened once for the complex solves.
-            B_is_identity ? copyto!(bq, qblk) : mul!(bq, B, qblk)
-            copyto!(rhs_blk, bq)
+            copyto!(rhs_blk, B_is_identity ? qblk : mul!(bq, B, qblk))
             _mpi_local_projection!(qpl,local_factors,rhs_blk,mpi_state.local_Wne,Yv; scale=2)
         catch err
             @debug "MPI local projection preparation failed" exception=err
@@ -115,7 +110,7 @@ function mpi_feast_scsrgv!(A::SparseMatrixCSC{T,Int}, B::SparseMatrixCSC{T,Int},
         # parts, half the data. The reduce is in place: root's qf becomes the
         # global sum, no fresh buffer.
         @. qf = real(qpl)
-        MPI.Reduce!(qf, MPI.SUM, root, comm)
+        MPI.Reduce!(qf, +, root, comm)
         offset == zero(T) || (qf .+= offset .* qblk)
 
         rank_r = active_dim
@@ -129,14 +124,14 @@ function mpi_feast_scsrgv!(A::SparseMatrixCSC{T,Int}, B::SparseMatrixCSC{T,Int},
                     _feast_screen_spurious!(keep, qf, qblk, res,
                                             M_found, eps_tolerance, lambda, Zne_global,
                                             Wne_global; half=true, offset=offset,
-                                            residual_scale=res_scale, interval=(Emin, Emax)) : nothing
+                                            residual_scale=res_scale, interval=(Emin, Emax),
+                                            sweeps=loop + 1, probes=M0) : nothing
                 if kept !== nothing
                     M = _feast_compact_pairs!(lambda, q, res, keep, M_found)
                     epsout = M > 0 ? maximum(view(res, 1:M)) : zero(T)
                     status = 1
                 else
-                    rank_r = _feast_qr_compress!(q_basis, Q_filtered, active_dim;
-                                                 rank_tol=sqrt(eps(T)))
+                    rank_r = _feast_projection_basis!(q_basis, Q_filtered, active_dim; scratch=AQ)
                     if rank_r == 0
                         status = 2
                         info_code = Int(Feast_ERROR_NO_CONVERGENCE)
@@ -175,7 +170,8 @@ function mpi_feast_scsrgv!(A::SparseMatrixCSC{T,Int}, B::SparseMatrixCSC{T,Int},
                         mul!(view(q, :, 1:rank_r), q_rank, v_red)
                         copyto!(view(lambda, 1:rank_r), lambda_red)
                         M = _feast_reorder_by_interval!(lambda, q, perm, lambda_tmp, q_tmp,
-                                                        Emin, Emax, rank_r)
+                                                        Emin, Emax, rank_r; scale=res_scale,
+                                                        pencil=(AQ_r, Aq_r, v_red, rows))
                         if M == 0
                             # No Ritz value in the interval. It is empty only
                             # once the subspace has settled outside it (see
@@ -183,7 +179,11 @@ function mpi_feast_scsrgv!(A::SparseMatrixCSC{T,Int}, B::SparseMatrixCSC{T,Int},
                             empty, empty_dist = _feast_region_looks_empty(
                                 view(lambda, 1:rank_r), (Emin + Emax) / 2,
                                 (Emax - Emin) / 2, Zne_global, Wne_global, true,
-                                empty_dist; offset=offset)
+                                empty_dist; offset=offset,
+                                filtered_ratio=_feast_max_filter_gain(qf, qblk, active_dim),
+                                complete_subspace=rank_r == N, trial=qblk, filtered=qf,
+                                scale=res_scale, sweeps=loop + 1, probes=M0,
+                                room=rank_r < M0)
                             epsout = zero(T)
                             if empty
                                 status = 1
@@ -199,10 +199,14 @@ function mpi_feast_scsrgv!(A::SparseMatrixCSC{T,Int}, B::SparseMatrixCSC{T,Int},
                                 nrm = norm(view(q, :, j))
                                 nrm > 0 && (view(q, :, j) ./= nrm)
                             end
-                            feast_residual!(A, B, lambda, q, res, M,
-                                            residual_Aq, residual_Bq, residual; scale=res_scale)
+                            feast_residual!(A, B_is_identity ? nothing : B, lambda, q, res, M,
+                                            residual_Aq, residual_Bq, residual; scale=res_scale, interval=(Emin, Emax))
                             epsout = maximum(view(res, 1:M))
-                            status = epsout <= convergence_tol ? 1 : 0
+                            converged = _feast_interval_converged(
+                                res, lambda, M, rank_r, N, eps_tolerance, res_scale,
+                                (Emin, Emax), Zne_global, Wne_global, true, qblk, qf; offset, M0,
+                                sweeps=loop + 1, probes=M0, vectors=q, rows)
+                            status = converged ? 1 : 0
                         end
                     end
                 end
@@ -233,8 +237,8 @@ function mpi_feast_scsrgv!(A::SparseMatrixCSC{T,Int}, B::SparseMatrixCSC{T,Int},
             mpi_state.converged = true
             mpi_state.info = _feast_exit_info(true, M, M0, N)
             feast_sort!(lambda, q, res, M)
-            return FeastResult{T, T}(lambda[1:M], q[:, 1:M], M, res[1:M],
-                                     mpi_state.info, epsout, loop)
+            return report(FeastResult{T, T}(lambda[1:M], q[:, 1:M], M, res[1:M],
+                                            mpi_state.info, epsout, loop))
         end
 
         active_dim = rank_r
@@ -247,84 +251,6 @@ function mpi_feast_scsrgv!(A::SparseMatrixCSC{T,Int}, B::SparseMatrixCSC{T,Int},
     mpi_state.info = info_code
     M = M_found
     M > 1 && feast_sort!(lambda, q, res, M)
-    return FeastResult{T, T}(lambda[1:M], q[:, 1:M], M, res[1:M],
-                             info_code, epsout, loop_done)
-end
-
-# Sparse moment computation for MPI (returns moments and Q_proj)
-function mpi_compute_sparse_moments(A::SparseMatrixCSC{T,Int}, B::SparseMatrixCSC{T,Int},
-                                   work::Matrix{T}, local_Zne::Vector{Complex{T}},
-                                   local_Wne::Vector{Complex{T}}, M0::Int) where T<:Real
-
-    local_ne = length(local_Zne)
-    N = size(A, 1)
-    Aq_local = zeros(T, M0, M0)
-    Sq_local = zeros(T, M0, M0)
-    Q_proj_local = zeros(T, N, M0)
-
-    for e in 1:local_ne
-        z = local_Zne[e]
-        w = local_Wne[e]
-
-        try
-            # Sparse system formation and solve
-            system_matrix = z * B - A
-            F = lu(system_matrix)
-
-            rhs = B * work[:, 1:M0]
-            workc_local = F \ rhs
-
-            # Factor of 2 for half-contour symmetry
-            weight = 2 * w
-
-            # Accumulate moments
-            for j in 1:M0
-                for i in 1:M0
-                    inner_product = dot(work[:, i], workc_local[:, j])
-                    Aq_local[i, j] += real(weight * inner_product)
-                    Sq_local[i, j] += real(weight * z * inner_product)
-                end
-            end
-
-            # Accumulate filtered subspace contribution
-            Q_proj_local .+= real.(weight .* workc_local)
-
-        catch err
-            @warn "MPI rank $(MPI.Comm_rank(MPI.COMM_WORLD)): Sparse solve failed: $err"
-        end
-    end
-
-    return Aq_local, Sq_local, Q_proj_local
-end
-
-# Sparse residual computation for MPI
-function mpi_compute_sparse_residuals!(A::SparseMatrixCSC{T,Int}, B::SparseMatrixCSC{T,Int},
-                                      lambda::Vector{T}, q::Matrix{T}, res::Vector{T},
-                                      M::Int, comm::MPI.Comm;
-                                      scale = _feast_default_residual_scale(lambda, M)) where T<:Real
-
-    rank = MPI.Comm_rank(comm)
-    nprocs = MPI.Comm_size(comm)
-
-    # Distribute eigenvalue computations
-    eigs_per_rank = div(M, nprocs)
-    remainder = M % nprocs
-
-    start_idx = rank * eigs_per_rank + min(rank, remainder) + 1
-    local_count = eigs_per_rank + (rank < remainder ? 1 : 0)
-    end_idx = start_idx + local_count - 1
-
-    # `res` is the full M0 workspace vector. MPI reductions require send and
-    # receive buffers with matching lengths, even though only the first M
-    # entries are active for the current iteration.
-    local_res = zeros(T, length(res))
-    for j in start_idx:min(end_idx, M)
-        Aq = A * q[:, j]
-        Bq = B * q[:, j]
-        residual = Aq - lambda[j] * Bq
-        local_res[j] = _feast_scaled_residual(residual, Bq, lambda[j], scale)
-    end
-
-    # Reduce across ranks
-    MPI.Allreduce!(local_res, res, MPI.SUM, comm)
+    return report(FeastResult{T, T}(lambda[1:M], q[:, 1:M], M, res[1:M],
+                                    info_code, epsout, loop_done))
 end

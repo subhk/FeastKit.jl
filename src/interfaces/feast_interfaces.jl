@@ -37,36 +37,18 @@ function feast(A::AbstractMatrix{T}, B::AbstractMatrix{T},
                parallel::Union{Bool, Symbol, Nothing} = nothing,
                strict_backend::Bool = false,
                use_threads::Bool = true,
-               comm = nothing) where T<:Real
+               comm = nothing) where T<:AbstractFloat
     if subspace_size === :auto
         return _feast_auto_solve(A, B, interval, (; fpm, tol, maxiter, quadrature_points, solver, solver_opts, initial_subspace, mixed_precision, backend, parallel, strict_backend, use_threads, comm);
                                  M0=M0, max_subspace_size=max_subspace_size, general=false)
     end
     max_subspace_size === nothing || throw(ArgumentError("max_subspace_size requires subspace_size=:auto"))
-    # Main Feast interface for real symmetric generalized eigenvalue problems
-    T <: Integer && return feast(float.(A), float.(B),
-                                 (float(interval[1]), float(interval[2]));
-                                 M0=M0, fpm=fpm, backend=backend, parallel=parallel,
-                                 subspace_size=subspace_size, tol=tol, maxiter=maxiter, initial_subspace=initial_subspace, max_subspace_size=max_subspace_size, mixed_precision=mixed_precision,
-                                 quadrature_points=quadrature_points, solver=solver, solver_opts=solver_opts,
-                                 strict_backend=strict_backend, use_threads=use_threads,
-                                 comm=comm)
-    size(A, 1) == size(A, 2) || throw(ArgumentError("A must be square"))
-    size(B) == size(A) || throw(ArgumentError("B must match the size of A"))
-    issymmetric(A) || throw(ArgumentError("feast expects a symmetric real matrix A; use feast_general for non-symmetric problems"))
-    issymmetric(B) || throw(ArgumentError("B must be symmetric positive definite for real generalized problems"))
 
-    feast_validate_interval(A, B, interval)
-
-    (; params, solver_options, M0, backend_choice, allow_backend_fallback) =
-        _feast_prepare_assembled(A; M0=M0, subspace_size=subspace_size, fpm=fpm,
+    (; params, solver_options, M0, backend_choice, allow_backend_fallback, A_exec, B_exec) =
+        _feast_prepare_assembled(A, B, interval; M0=M0, subspace_size=subspace_size, fpm=fpm,
                                 tol=tol, maxiter=maxiter, quadrature_points=quadrature_points,
                                 solver=solver, solver_opts=solver_opts, parallel=parallel,
                                 backend=backend, strict_backend=strict_backend, comm=comm, mixed_precision=mixed_precision, initial_subspace=initial_subspace)
-
-    # Materialization happens after validation so user-facing errors still refer
-    # to the original matrix shape and symmetry expectations.
-    A_exec, B_exec = _materialize_pencil(A, B; dense=params[42] == 1)
 
     return _execute_feast(A_exec, B_exec, interval, backend_choice, M0, params,
                           comm, use_threads, allow_backend_fallback; solver_options=solver_options)
@@ -89,21 +71,12 @@ function feast(A::AbstractMatrix{Complex{T}}, B::AbstractMatrix{Complex{T}},
                                  M0=M0, max_subspace_size=max_subspace_size, general=false)
     end
     max_subspace_size === nothing || throw(ArgumentError("max_subspace_size requires subspace_size=:auto"))
-    # Feast interface for complex Hermitian generalized eigenvalue problems
-    size(A, 1) == size(A, 2) || throw(ArgumentError("A must be square"))
-    size(B) == size(A) || throw(ArgumentError("B must match the size of A"))
-    ishermitian(A) || throw(ArgumentError("feast expects a Hermitian matrix A when using real intervals; call feast_general for non-Hermitian problems"))
-    ishermitian(B) || throw(ArgumentError("B must be Hermitian positive definite for complex generalized problems"))
 
-    feast_validate_interval(A, B, interval)
-
-    (; params, solver_options, M0, backend_choice, allow_backend_fallback) =
-        _feast_prepare_assembled(A; M0=M0, subspace_size=subspace_size, fpm=fpm,
+    (; params, solver_options, M0, backend_choice, allow_backend_fallback, A_exec, B_exec) =
+        _feast_prepare_assembled(A, B, interval; M0=M0, subspace_size=subspace_size, fpm=fpm,
                                 tol=tol, maxiter=maxiter, quadrature_points=quadrature_points,
                                 solver=solver, solver_opts=solver_opts, parallel=parallel,
                                 backend=backend, strict_backend=strict_backend, comm=comm, mixed_precision=mixed_precision, initial_subspace=initial_subspace)
-
-    A_exec, B_exec = _materialize_pencil(A, B; dense=params[42] == 1)
 
     return _execute_feast(A_exec, B_exec, interval, backend_choice, M0, params,
                           comm, use_threads, allow_backend_fallback; solver_options=solver_options)
@@ -118,43 +91,20 @@ function feast(A::AbstractMatrix{T}, interval::Tuple{T,T};
                backend::Union{Symbol, Nothing} = nothing,
                parallel::Union{Bool, Symbol, Nothing} = nothing,
                strict_backend::Bool = false,
-               use_threads::Bool = true, comm = nothing) where T<:Real
+               use_threads::Bool = true, comm = nothing) where T<:AbstractFloat
     if subspace_size === :auto
         return _feast_auto_solve(A, nothing, interval, (; fpm, tol, maxiter, quadrature_points, solver, solver_opts, initial_subspace, mixed_precision, backend, parallel, strict_backend, use_threads, comm);
                                  M0=M0, max_subspace_size=max_subspace_size, general=false)
     end
     max_subspace_size === nothing || throw(ArgumentError("max_subspace_size requires subspace_size=:auto"))
-    # Feast interface for standard real symmetric eigenvalue problems (B = I)
-    # No FEAST path can run in integer arithmetic: the tolerance is 10^-fpm[3]
-    # and the contour is complex. Promote and re-enter.
-    T <: Integer && return feast(float.(A), (float(interval[1]), float(interval[2]));
-                                 M0=M0, fpm=fpm, backend=backend, parallel=parallel,
-                                 subspace_size=subspace_size, tol=tol, maxiter=maxiter, initial_subspace=initial_subspace, max_subspace_size=max_subspace_size, mixed_precision=mixed_precision,
-                                 quadrature_points=quadrature_points, solver=solver, solver_opts=solver_opts,
-                                 strict_backend=strict_backend, use_threads=use_threads,
-                                 comm=comm)
-    N = size(A, 1)
-    size(A, 2) == N || throw(ArgumentError("A must be square"))
-    issymmetric(A) || throw(ArgumentError("feast expects a symmetric real matrix A; use feast_general for non-symmetric problems"))
-    feast_validate_interval(A, interval)
 
-    (; params, solver_options, M0, backend_choice, allow_backend_fallback) =
-        _feast_prepare_assembled(A; M0=M0, subspace_size=subspace_size, fpm=fpm,
+    (; params, solver_options, M0, backend_choice, allow_backend_fallback, A_exec) =
+        _feast_prepare_assembled(A, nothing, interval; M0=M0, subspace_size=subspace_size, fpm=fpm,
                                 tol=tol, maxiter=maxiter, quadrature_points=quadrature_points,
                                 solver=solver, solver_opts=solver_opts, parallel=parallel,
                                 backend=backend, strict_backend=strict_backend, comm=comm, mixed_precision=mixed_precision, initial_subspace=initial_subspace)
-    A_exec = _materialize_matrix(A; dense=params[42] == 1)
 
-    if backend_choice == :serial
-        if A_exec isa Matrix
-            return feast_syev!(A_exec, interval[1], interval[2], M0, params; solver_options...)
-        elseif A_exec isa SparseMatrixCSC
-            return feast_scsrev!(A_exec, interval[1], interval[2], M0, params; solver_options...)
-        end
-    end
-
-    B = A_exec isa SparseMatrixCSC ? spdiagm(0 => fill(one(T), N)) : Matrix{T}(I, N, N)
-    return _execute_feast(A_exec, B, interval, backend_choice, M0, params,
+    return _execute_feast(A_exec, nothing, interval, backend_choice, M0, params,
                           comm, use_threads, allow_backend_fallback; solver_options=solver_options)
 end
 
@@ -173,30 +123,14 @@ function feast(A::AbstractMatrix{Complex{T}}, interval::Tuple{T,T};
                                  M0=M0, max_subspace_size=max_subspace_size, general=false)
     end
     max_subspace_size === nothing || throw(ArgumentError("max_subspace_size requires subspace_size=:auto"))
-    # Feast interface for standard complex Hermitian eigenvalue problems (B = I)
-    N = size(A, 1)
-    size(A, 2) == N || throw(ArgumentError("A must be square"))
-    ishermitian(A) || throw(ArgumentError("feast expects a Hermitian matrix A when using real intervals; call feast_general for non-Hermitian problems"))
-    feast_validate_interval(A, interval)
 
-    (; params, solver_options, M0, backend_choice, allow_backend_fallback) =
-        _feast_prepare_assembled(A; M0=M0, subspace_size=subspace_size, fpm=fpm,
+    (; params, solver_options, M0, backend_choice, allow_backend_fallback, A_exec) =
+        _feast_prepare_assembled(A, nothing, interval; M0=M0, subspace_size=subspace_size, fpm=fpm,
                                 tol=tol, maxiter=maxiter, quadrature_points=quadrature_points,
                                 solver=solver, solver_opts=solver_opts, parallel=parallel,
                                 backend=backend, strict_backend=strict_backend, comm=comm, mixed_precision=mixed_precision, initial_subspace=initial_subspace)
-    A_exec = _materialize_matrix(A; dense=params[42] == 1)
 
-    if backend_choice == :serial
-        if A_exec isa Matrix
-            return feast_heev!(A_exec, interval[1], interval[2], M0, params; solver_options...)
-        elseif A_exec isa SparseMatrixCSC
-            return feast_hcsrev!(A_exec, interval[1], interval[2], M0, params; solver_options...)
-        end
-    end
-
-    identity_vals = fill(one(Complex{T}), N)
-    B = A_exec isa SparseMatrixCSC ? spdiagm(0 => identity_vals) : Matrix{Complex{T}}(I, N, N)
-    return _execute_feast(A_exec, B, interval, backend_choice, M0, params,
+    return _execute_feast(A_exec, nothing, interval, backend_choice, M0, params,
                           comm, use_threads, allow_backend_fallback; solver_options=solver_options)
 end
 
@@ -225,21 +159,12 @@ function feast_general(A::AbstractMatrix, B::AbstractMatrix,
                                  M0=M0, max_subspace_size=max_subspace_size, general=true)
     end
     max_subspace_size === nothing || throw(ArgumentError("max_subspace_size requires subspace_size=:auto"))
-    # Feast interface for general (non-Hermitian) eigenvalue problems
-    # Uses circular contour in complex plane
 
-    size(A, 1) == size(A, 2) || throw(ArgumentError("A must be square"))
-    size(B) == size(A) || throw(ArgumentError("B must match the size of A"))
-
-    N = size(A, 1)
-
-    (; params, solver_options, M0, backend_choice, allow_backend_fallback) =
-        _feast_prepare_assembled(A; M0=M0, subspace_size=subspace_size, fpm=fpm,
+    (; params, solver_options, M0, backend_choice, allow_backend_fallback, A_exec, B_exec, center_exec, radius_exec) =
+        _feast_prepare_assembled(A, B, (center, radius); M0=M0, subspace_size=subspace_size, fpm=fpm,
                                 tol=tol, maxiter=maxiter, quadrature_points=quadrature_points,
                                 solver=solver, solver_opts=solver_opts, parallel=parallel,
                                 backend=backend, strict_backend=strict_backend, comm=comm, mixed_precision=mixed_precision, initial_subspace=initial_subspace, general=true)
-
-    (; A_exec, B_exec, center_exec, radius_exec) = _feast_prepare_general_matrices(A, B, center, radius; dense=params[42] == 1)
 
     return _execute_feast_general(A_exec, B_exec, center_exec, radius_exec,
                                   backend_choice, M0, params, comm, use_threads,
@@ -270,32 +195,14 @@ function feast_general(A::AbstractMatrix, center::Complex{T}, radius::T;
                                  M0=M0, max_subspace_size=max_subspace_size, general=true)
     end
     max_subspace_size === nothing || throw(ArgumentError("max_subspace_size requires subspace_size=:auto"))
-    # Feast interface for standard general eigenvalue problems (B = I)
 
-    size(A, 1) == size(A, 2) || throw(ArgumentError("A must be square"))
-
-    N = size(A, 1)
-
-    (; params, solver_options, M0, backend_choice, allow_backend_fallback) =
-        _feast_prepare_assembled(A; M0=M0, subspace_size=subspace_size, fpm=fpm,
+    (; params, solver_options, M0, backend_choice, allow_backend_fallback, A_exec, center_exec, radius_exec) =
+        _feast_prepare_assembled(A, nothing, (center, radius); M0=M0, subspace_size=subspace_size, fpm=fpm,
                                 tol=tol, maxiter=maxiter, quadrature_points=quadrature_points,
                                 solver=solver, solver_opts=solver_opts, parallel=parallel,
                                 backend=backend, strict_backend=strict_backend, comm=comm, mixed_precision=mixed_precision, initial_subspace=initial_subspace, general=true)
 
-    (; A_exec, center_exec, radius_exec) = _feast_prepare_general_matrices(A, nothing, center, radius; dense=params[42] == 1)
-
-    if backend_choice == :serial
-        if A_exec isa Matrix
-            return feast_geev!(A_exec, center_exec, radius_exec, M0, params; solver_options...)
-        elseif A_exec isa SparseMatrixCSC
-            return feast_gcsrev!(A_exec, center_exec, radius_exec, M0, params; solver_options...)
-        end
-    end
-
-    B_exec = A_exec isa SparseMatrixCSC ?
-             spdiagm(0 => fill(one(eltype(A_exec)), N)) :
-             Matrix{eltype(A_exec)}(I, N, N)
-    return _execute_feast_general(A_exec, B_exec, center_exec, radius_exec,
+    return _execute_feast_general(A_exec, nothing, center_exec, radius_exec,
                                   backend_choice, M0, params, comm, use_threads,
                                   allow_backend_fallback; solver_options=solver_options)
 end
@@ -313,6 +220,15 @@ function feast(A::AbstractMatrix, interval::Tuple{Real,Real}; kwargs...)
         throw(ArgumentError("feast does not support element type $(eltype(A))"))
     return feast(Ap, _feast_promote_interval(Ap, interval); kwargs...)
 end
+
+# `I` as the mass matrix is the standard problem, and `c*I` a scaled one.
+_feast_with_mass(solve, A, B::UniformScaling, region...; kwargs...) =
+    isone(B.λ) ? solve(A, region...; kwargs...) :
+                 solve(A, Diagonal(fill(B.λ, size(A, 1))), region...; kwargs...)
+feast(A::AbstractMatrix, B::UniformScaling, region::Union{Tuple{Real,Real},FeastContour}; kwargs...) =
+    _feast_with_mass(feast, A, B, region; kwargs...)
+feast_general(A::AbstractMatrix, B::UniformScaling, center::Number, radius::Real; kwargs...) =
+    _feast_with_mass(feast_general, A, B, center, radius; kwargs...)
 
 # A real center is a point on the real axis.
 feast_general(A::AbstractMatrix, center::Real, radius::Real; kwargs...) =

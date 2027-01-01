@@ -7,17 +7,23 @@ function _mpi_solver_choice(solver::Symbol)
     return solver_choice
 end
 
-function _mpi_success_count(local_success::Bool, comm::MPI.Comm)
-    flag = [local_success ? 1 : 0]
-    return MPI.Allreduce(flag, MPI.SUM, comm)[1]
-end
-
 # Inner solves need headroom below the requested outer eigenpair residual.
 # Use the same precision-aware outer target as the driver, and never ask a
 # default inner solve for accuracy below machine epsilon. Explicit tolerances
 # remain a caller-controlled override.
 function _mpi_solver_tolerance(fpm, ::Type{T}, solver_tol) where T<:AbstractFloat
     return solver_tol == 0 ? max(T(0.01)*feast_tolerance(fpm,T),eps(T)) : T(solver_tol)
+end
+
+function _mpi_complex_setup(A::AbstractMatrix{Complex{T}}, B, region, M0, fpm, comm,
+                            solver, solver_tol, solver_restart; general=false) where T
+    return _mpi_setup(comm) do
+        n = _mpi_check_inputs(A, B, region..., M0, fpm; general)
+        choice = _mpi_solver_choice(solver)
+        tolerance = _mpi_solver_tolerance(fpm, T, solver_tol)
+        workspace = choice === :gmres ? _feast_krylov_workspace(n, T, solver_restart, solver_tol == 0) : nothing
+        (n, choice, tolerance, workspace)
+    end
 end
 
 function _mpi_distribute_complex_contour!(mpi_state::MPIFeastState{T},
@@ -30,263 +36,44 @@ function _mpi_distribute_complex_contour!(mpi_state::MPIFeastState{T},
     return mpi_state
 end
 
-function mpi_compute_complex_hermitian_moments(
-    A::SparseMatrixCSC{Complex{T},Int},
-    B::SparseMatrixCSC{Complex{T},Int},
-    Q_basis::Matrix{Complex{T}},
-    local_Zne::Vector{Complex{T}},
-    local_Wne::Vector{Complex{T}},
-    M0::Int,
-    solver_choice::Symbol,
-    tol::T,
-    maxiter::Int,
-    restart::Int,
-    comm::MPI.Comm; workspace=nothing,
-) where T<:Real
-    N = size(A, 1)
-    zAq_local = zeros(Complex{T}, M0, M0)
-    zSq_local = zeros(Complex{T}, M0, M0)
-    Q_proj_local = zeros(Complex{T}, N, M0)
-    rhs = Matrix{Complex{T}}(undef, N, M0)
-    solutions = similar(rhs)
-    moment = Matrix{Complex{T}}(undef, M0, M0)
-    local_success = true
-
-    mul!(rhs, B, Q_basis)
-    for e in eachindex(local_Zne)
-        z = local_Zne[e]
-        weight = local_Wne[e]
-        try
-            if solver_choice == :direct
-                F = lu(z * B - A)
-                ldiv!(solutions, F, rhs)
-            else
-                local_success = solve_shifted_iterative!(solutions, rhs, A, B, z,
-                                                         tol, maxiter, restart; workspace=workspace,
-                                                     trial=Q_basis)
-                local_success || break
-            end
-        catch err
-            @warn "MPI rank $(MPI.Comm_rank(comm)): complex Hermitian solve failed for contour point $e" exception=err
-            local_success = false
-            break
-        end
-
-        mul!(moment, adjoint(Q_basis), solutions)
-        @. zAq_local += weight * moment
-        @. zSq_local += (weight * z) * moment
-        @. Q_proj_local += weight * solutions
+# The drivers use the filtered subspace directly. Reuse their three
+# projection buffers and the per-solve Krylov workspace across all sweeps.
+function _mpi_iterative_projection!(dest, solution, rhs, A, B, Q, nodes, weights,
+                                    tol, maxiter, restart, workspace; coupled=0)
+    fill!(dest, zero(eltype(dest)))
+    isempty(nodes) && return true
+    B === nothing ? copyto!(rhs, Q) : mul!(rhs, B, Q)
+    for i in eachindex(nodes, weights)
+        FeastKit._feast_shifted_solve!(solution, rhs, A, B, nodes[i], size(Q, 2),
+                                      tol, maxiter, restart;
+                                      workspace, trial=Q, coupled) || return false
+        w = weights[i]
+        @. dest += w * solution
     end
-
-    return zAq_local, zSq_local, Q_proj_local, local_success
+    return true
 end
 
-function mpi_compute_complex_hermitian_moments(
-    A::Matrix{Complex{T}},
-    B::Matrix{Complex{T}},
-    Q_basis::Matrix{Complex{T}},
-    local_Zne::Vector{Complex{T}},
-    local_Wne::Vector{Complex{T}},
-    M0::Int,
-    solver_choice::Symbol,
-    tol::T,
-    maxiter::Int,
-    restart::Int,
-    comm::MPI.Comm; workspace=nothing,
-) where T<:Real
-    N = size(A, 1)
-    zAq_local = zeros(Complex{T}, M0, M0)
-    zSq_local = zeros(Complex{T}, M0, M0)
-    Q_proj_local = zeros(Complex{T}, N, M0)
-    rhs = Matrix{Complex{T}}(undef, N, M0)
-    solutions = similar(rhs)
-    moment = Matrix{Complex{T}}(undef, M0, M0)
-    local_success = true
-
-    mul!(rhs, B, Q_basis)
-    if solver_choice == :direct
-        shifted = Matrix{Complex{T}}(undef, N, N)
-        for e in eachindex(local_Zne)
-            z = local_Zne[e]
-            weight = local_Wne[e]
-            try
-                @. shifted = z * B - A
-                F = lu!(shifted)
-                ldiv!(solutions, F, rhs)
-            catch err
-                @warn "MPI rank $(MPI.Comm_rank(comm)): dense complex Hermitian solve failed for contour point $e" exception=err
-                local_success = false
-                break
-            end
-
-            mul!(moment, adjoint(Q_basis), solutions)
-            @. zAq_local += weight * moment
-            @. zSq_local += (weight * z) * moment
-            @. Q_proj_local += weight * solutions
-        end
-    else
-        rhs_copy = similar(rhs)
-        tmpAx = Vector{Complex{T}}(undef, N)
-        tmpBx = Vector{Complex{T}}(undef, N)
-        current_shift = Ref(zero(Complex{T}))
-
-        function shifted_mul!(y::Vector{Complex{T}}, x::Vector{Complex{T}})
-            mul!(tmpBx, B, x)
-            @. tmpBx = current_shift[] * tmpBx
-            mul!(tmpAx, A, x)
-            @. y = tmpBx - tmpAx
-            return y
-        end
-
-        for e in eachindex(local_Zne)
-            z = local_Zne[e]
-            weight = local_Wne[e]
-            try
-                current_shift[] = z
-                copyto!(rhs_copy, rhs)
-                local_success = solve_dense_shifted!(solutions, rhs_copy,
-                                                     shifted_mul!, solver_choice,
-                                                     tol, maxiter, restart; workspace=workspace,
-                                                     trial=Q_basis)
-                local_success || break
-            catch err
-                @warn "MPI rank $(MPI.Comm_rank(comm)): dense iterative complex Hermitian solve failed for contour point $e" exception=err
-                local_success = false
-                break
-            end
-
-            mul!(moment, adjoint(Q_basis), solutions)
-            @. zAq_local += weight * moment
-            @. zSq_local += (weight * z) * moment
-            @. Q_proj_local += weight * solutions
-        end
+# The Ritz reordering scratch is free until the new Ritz vectors are formed.
+# Build the thin Q there, retaining the filtered block for convergence tests.
+function _mpi_complex_basis!(basis, work, projected)
+    if size(projected, 1) == size(projected, 2)
+        return copyto!(basis, I)
     end
-
-    return zAq_local, zSq_local, Q_proj_local, local_success
-end
-
-function mpi_compute_complex_general_projection(
-    A::SparseMatrixCSC{Complex{T},Int},
-    B::SparseMatrixCSC{Complex{T},Int},
-    Q_basis::Matrix{Complex{T}},
-    local_Zne::Vector{Complex{T}},
-    local_Wne::Vector{Complex{T}},
-    M0::Int,
-    solver_choice::Symbol,
-    tol::T,
-    maxiter::Int,
-    restart::Int,
-    comm::MPI.Comm; workspace=nothing,
-) where T<:Real
-    N = size(A, 1)
-    Q_proj_local = zeros(Complex{T}, N, M0)
-    rhs = Matrix{Complex{T}}(undef, N, M0)
-    solutions = similar(rhs)
-    local_success = true
-
-    mul!(rhs, B, Q_basis)
-    for e in eachindex(local_Zne)
-        z = local_Zne[e]
-        try
-            if solver_choice == :direct
-                F = lu(z * B - A)
-                ldiv!(solutions, F, rhs)
-            else
-                local_success = solve_shifted_iterative!(solutions, rhs, A, B, z,
-                                                         tol, maxiter, restart; workspace=workspace,
-                                                     trial=Q_basis)
-                local_success || break
-            end
-        catch err
-            @warn "MPI rank $(MPI.Comm_rank(comm)): complex general solve failed for contour point $e" exception=err
-            local_success = false
-            break
-        end
-        @. Q_proj_local += local_Wne[e] * solutions
-    end
-
-    return Q_proj_local, local_success
-end
-
-function mpi_compute_complex_general_projection(
-    A::Matrix{Complex{T}},
-    B::Matrix{Complex{T}},
-    Q_basis::Matrix{Complex{T}},
-    local_Zne::Vector{Complex{T}},
-    local_Wne::Vector{Complex{T}},
-    M0::Int,
-    solver_choice::Symbol,
-    tol::T,
-    maxiter::Int,
-    restart::Int,
-    comm::MPI.Comm; workspace=nothing,
-) where T<:Real
-    N = size(A, 1)
-    Q_proj_local = zeros(Complex{T}, N, M0)
-    rhs = Matrix{Complex{T}}(undef, N, M0)
-    solutions = similar(rhs)
-    local_success = true
-
-    mul!(rhs, B, Q_basis)
-    if solver_choice == :direct
-        shifted = Matrix{Complex{T}}(undef, N, N)
-        for e in eachindex(local_Zne)
-            z = local_Zne[e]
-            try
-                @. shifted = z * B - A
-                F = lu!(shifted)
-                ldiv!(solutions, F, rhs)
-            catch err
-                @warn "MPI rank $(MPI.Comm_rank(comm)): dense complex general solve failed for contour point $e" exception=err
-                local_success = false
-                break
-            end
-            @. Q_proj_local += local_Wne[e] * solutions
-        end
-    else
-        rhs_copy = similar(rhs)
-        tmpAx = Vector{Complex{T}}(undef, N)
-        tmpBx = Vector{Complex{T}}(undef, N)
-        current_shift = Ref(zero(Complex{T}))
-
-        function shifted_mul!(y::Vector{Complex{T}}, x::Vector{Complex{T}})
-            mul!(tmpBx, B, x)
-            @. tmpBx = current_shift[] * tmpBx
-            mul!(tmpAx, A, x)
-            @. y = tmpBx - tmpAx
-            return y
-        end
-
-        for e in eachindex(local_Zne)
-            z = local_Zne[e]
-            try
-                current_shift[] = z
-                copyto!(rhs_copy, rhs)
-                local_success = solve_dense_shifted!(solutions, rhs_copy,
-                                                     shifted_mul!, solver_choice,
-                                                     tol, maxiter, restart; workspace=workspace,
-                                                     trial=Q_basis)
-                local_success || break
-            catch err
-                @warn "MPI rank $(MPI.Comm_rank(comm)): dense iterative complex general solve failed for contour point $e" exception=err
-                local_success = false
-                break
-            end
-            @. Q_proj_local += local_Wne[e] * solutions
-        end
-    end
-
-    return Q_proj_local, local_success
+    return copyto!(basis, qr!(copyto!(work, projected)).Q)
 end
 
 function mpi_compute_complex_residuals!(A::AbstractMatrix{Complex{T}},
-                                        B::AbstractMatrix{Complex{T}},
+                                        B::Union{AbstractMatrix{Complex{T}},Nothing},
                                         lambda::AbstractVector,
                                         q::Matrix{Complex{T}},
                                         res::Vector{T},
                                         M::Int,
                                         comm::MPI.Comm;
-                                        scale = _feast_default_residual_scale(lambda, M)) where T<:Real
+                                        scale = _feast_default_residual_scale(lambda, M),
+                                        interval = nothing,
+                                        residual = Vector{Complex{T}}(undef, size(A, 1)),
+                                        Bq = similar(residual),
+                                        lambda_tmp = nothing) where T<:Real
     rank = MPI.Comm_rank(comm)
     nprocs = MPI.Comm_size(comm)
     eigs_per_rank = div(M, nprocs)
@@ -295,19 +82,28 @@ function mpi_compute_complex_residuals!(A::AbstractMatrix{Complex{T}},
     local_count = eigs_per_rank + (rank < remainder ? 1 : 0)
     end_idx = start_idx + local_count - 1
 
-    local_res = zeros(T, length(res))
-    residual = Vector{Complex{T}}(undef, size(A, 1))
-    Bq = similar(residual)
+    fill!(res, zero(T))
+    # With an interval, the owner of a pair also settles its eigenvalue (see
+    # _feast_interval_quotient), and the others need the settled value.
+    local_lambda = if interval !== nothing
+        tmp = lambda_tmp === nothing ? similar(lambda, M) : view(lambda_tmp, 1:M)
+        fill!(tmp, zero(eltype(lambda)))
+    end
     success = _mpi_collective_try(comm) do
         for j in start_idx:min(end_idx, M)
             qj = view(q, :, j)
             mul!(residual, A, qj)
-            mul!(Bq, B, qj)
-            @. residual = residual - lambda[j] * Bq
-            local_res[j] = _feast_scaled_residual(residual, Bq, lambda[j], scale)
+            bq = B === nothing ? qj : mul!(Bq, B, qj)
+            λ = lambda[j]
+            if interval !== nothing
+                λ = local_lambda[j] = _feast_interval_quotient(λ, qj, residual, bq, interval, scale)
+            end
+            @. residual = residual - λ * bq
+            res[j] = _feast_scaled_residual(residual, bq, λ, scale)
         end
     end
     success || return false
-    MPI.Allreduce!(local_res, res, MPI.SUM, comm)
+    MPI.Allreduce!(res, +, comm)
+    interval === nothing || MPI.Allreduce!(local_lambda, view(lambda, 1:M), +, comm)
     return true
 end

@@ -74,8 +74,6 @@ src/
     ├── shared.jl                 # Moment storage and contour distribution
     ├── dense.jl                  # Dense factorization and driver
     ├── sparse.jl                 # Sparse/worker factorization and driver
-    ├── dense_moments.jl          # Dense contour-point calculations
-    ├── sparse_moments.jl         # Sparse contour-point calculations
     ├── diagnostics.jl            # Distribution reporting and benchmarks
     ├── feast_parallel_rci.jl     # Parallel RCI state machine
     ├── feast_parallel_comparison.jl # Backend comparison utilities
@@ -84,8 +82,8 @@ src/
     ├── feast_mpi_interface.jl    # Hybrid execution wrapper
     └── mpi/                      # MPI implementation, inside FeastKitMPIExt
         ├── shared.jl             # Collective guards and contour setup
-        ├── real_dense.jl         # Dense real driver, moments, residuals
-        ├── real_sparse.jl        # Sparse real driver, moments, residuals
+        ├── real_dense.jl         # Dense real driver
+        ├── real_sparse.jl        # Sparse real driver
         ├── complex_projection.jl # Complex projections and residuals
         ├── hermitian.jl          # Complex Hermitian driver
         ├── general.jl            # General complex driver
@@ -307,6 +305,16 @@ Use `FeastError` enum codes:
 ```julia
 if result.info != Int(Feast_SUCCESS)
     # Handle error based on code
+end
+```
+
+A driver that turns an exception into an `info` code must first let an interrupt
+pass, or Ctrl-C would look like a failed solve:
+
+```julia
+catch err
+    _feast_is_interrupt(err) && rethrow()
+    info[] = Int(Feast_ERROR_LAPACK)
 end
 ```
 

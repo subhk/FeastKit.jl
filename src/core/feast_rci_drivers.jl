@@ -15,6 +15,12 @@
 # the filtered subspace -- pure quadrature noise for a real pencil -- survive
 # rank compression, producing spurious Ritz pairs.
 
+# Each sweep requests a factorization and solve per node, then up to four
+# multiplies for projection and residuals. Include the initial sweep, scale
+# probes and termination. Read the actual node count after RCI initialization
+# so custom contours and the expanded Hermitian contour are covered too.
+_feast_rci_job_budget(ne, maxloop) = (2 * ne + 4) * (maxloop + 1) + 8
+
 # Build (z*B - A), or (z*I - A) when B is nothing, in complex arithmetic from
 # real storage without materializing complex copies of A and B.
 function _feast_shifted_complex(A::Matrix{T}, ::Nothing, z::Complex{T}) where T<:Real
@@ -36,39 +42,9 @@ function _feast_shifted_complex(A::Matrix{T}, B::Matrix{T}, z::Complex{T}) where
     return dest
 end
 
-# z*I - A for real sparse storage, built straight into the complex result so no
-# sparse identity is materialized on every contour point.
-function _feast_shifted_complex(A::SparseMatrixCSC{T,Int}, ::Nothing,
-                                z::Complex{T}) where T<:Real
-    N = size(A, 1)
-    size(A, 2) == N || throw(DimensionMismatch("A must be square"))
-
-    shifted = SparseMatrixCSC{Complex{T},Int}(A.m, A.n, copy(A.colptr),
-                                              copy(A.rowval),
-                                              Vector{Complex{T}}(undef, nnz(A)))
-    @inbounds @simd for i in eachindex(shifted.nzval)
-        shifted.nzval[i] = -A.nzval[i]
-    end
-
-    @inbounds for col in 1:N
-        diagonal_found = false
-        for p in shifted.colptr[col]:(shifted.colptr[col + 1] - 1)
-            row = shifted.rowval[p]
-            if row == col
-                shifted.nzval[p] += z
-                diagonal_found = true
-                break
-            elseif row > col
-                break
-            end
-        end
-        # A structurally missing diagonal entry cannot be filled in place, so
-        # fall back to the general path for that (rare) sparsity pattern.
-        diagonal_found || return spdiagm(0 => fill(z, N)) - A
-    end
-
-    return shifted
-end
+_feast_shifted_complex(A::SparseMatrixCSC{<:Union{T,Complex{T}},Int}, ::Nothing,
+                       z::Complex{T}) where T<:Real =
+    _feast_sparse_shifted_identity_minus(A, z)
 
 _feast_shifted_complex(A::SparseMatrixCSC{T,Int}, B::SparseMatrixCSC{T,Int},
                        z::Complex{T}) where T<:Real = z * B - A
@@ -88,10 +64,6 @@ function _feast_shifted_complex(A::Matrix{Complex{T}}, B::Matrix{Complex{T}},
     end
     return dest
 end
-
-_feast_shifted_complex(A::SparseMatrixCSC{Complex{T},Int}, ::Nothing,
-                       z::Complex{T}) where T<:Real =
-    _feast_sparse_shifted_identity_minus(A, z)
 
 _feast_shifted_complex(A::SparseMatrixCSC{Complex{T},Int},
                        B::SparseMatrixCSC{Complex{T},Int},
@@ -118,7 +90,7 @@ function _feast_shifted_solve!(dest::Matrix{Complex{T}},
                                A::Matrix, B::Union{Matrix,Nothing},
                                z::Complex{T}, ncols::Int, tol::T,
                                maxiter::Int, restart::Int; workspace=nothing,
-                               trial=nothing) where T<:Real
+                               trial=nothing, coupled::Int=0) where T<:Real
     N = size(A, 1)
     buffers = workspace === nothing ? _feast_krylov_workspace(N, T, restart) : workspace
     tmpA, tmpB = buffers.tmpA, buffers.tmpB
@@ -135,7 +107,8 @@ function _feast_shifted_solve!(dest::Matrix{Complex{T}},
     end
     return solve_dense_shifted!(view(dest, :, 1:ncols), view(rhs, :, 1:ncols),
                                 apply_shift!, :gmres, tol, maxiter, restart; workspace=buffers,
-                                trial=trial === nothing ? nothing : view(trial, :, 1:ncols))
+                                trial=trial === nothing ? nothing : view(trial, :, 1:ncols),
+                                coupled=coupled)
 end
 
 function _feast_shifted_solve!(dest::Matrix{Complex{T}},
@@ -144,17 +117,17 @@ function _feast_shifted_solve!(dest::Matrix{Complex{T}},
                                B::Union{SparseMatrixCSC,Nothing},
                                z::Complex{T}, ncols::Int, tol::T,
                                maxiter::Int, restart::Int; workspace=nothing,
-                               trial=nothing) where T<:Real
+                               trial=nothing, coupled::Int=0) where T<:Real
     trial_block = trial === nothing ? nothing : view(trial, :, 1:ncols)
     if B === nothing
         return solve_shifted_iterative_identity!(view(dest, :, 1:ncols),
                                                  view(rhs, :, 1:ncols),
                                                  A, z, tol, maxiter, restart; workspace=workspace,
-                                                 trial=trial_block)
+                                                 trial=trial_block, coupled=coupled)
     end
     return solve_shifted_iterative!(view(dest, :, 1:ncols), view(rhs, :, 1:ncols),
                                     A, B, z, tol, maxiter, restart; workspace=workspace,
-                                    trial=trial_block)
+                                    trial=trial_block, coupled=coupled)
 end
 
 
@@ -172,11 +145,28 @@ end
 # reached -- and with it the tightening counts the shrinkage twice, asking
 # GMRES for reductions near machine precision relative to an already tiny
 # right-hand side. An explicitly supplied `solver_tol` is honoured exactly.
-@inline function _feast_inner_tol(adaptive::Bool, final_tol::T, epsout::T,
-                                  loop::Int) where T<:Real
+#
+# A sweep over random probes, which are `probes` of the N-vectors on the right, needs more
+# care. GMRES can stop before it has noticed an enclosed eigenvector of which they have
+# less than the tolerance. Its solutions are then polynomials in A as far as that one is
+# concerned, the contour sum of which vanishes, and the eigenvector is lost. So resolve
+# the least part of it that the probes can be expected to have. If GMRES does not get
+# that far, the usual tolerance has to do (see `_feast_krylov_workspace`).
+const _FEAST_INNER_TOL = 1e-3
+
+function _feast_inner_tol(adaptive::Bool, final_tol::T, probes::Integer, N::Integer) where T<:Real
     adaptive || return final_tol
-    return max(final_tol, T(1e-3))
+    tol = T(_FEAST_INNER_TOL)
+    if probes > 0
+        tol = min(tol, _feast_probe_share(T, min(probes, _FEAST_PROBES), N) / 20)
+    end
+    return max(final_tol, tol)
 end
+
+# How many trial vectors of the coming sweep are random probes?
+_feast_new_probes(state::Union{FeastSRCIState,FeastHRCIState}) =
+    state.sweeps == 0 ? state.active - state.M : 0
+_feast_new_probes(state::FeastGRCIState) = state.active - state.known
 
 # Factorize a shifted system: for a solver's cache slot, or for one contour
 # point of an eigenvalue-count estimate. Every call factorizes afresh. An
@@ -230,7 +220,7 @@ function _feast_symmetric_real(A::AbstractMatrix{T},
     tol_value = solver_tol == 0.0 ? T(10.0^(-fpm[3])) : T(solver_tol)
     # Only the default tolerance is adapted; an explicit request is obeyed.
     adaptive_tol = solver_tol == 0.0
-    krylov_workspace = !solver_is_direct ? _feast_krylov_workspace(N, T, solver_restart) : nothing
+    krylov_workspace = !solver_is_direct ? _feast_krylov_workspace(N, T, solver_restart, adaptive_tol) : nothing
 
     workspace = FeastWorkspaceReal{T}(N, M0)
     _feast_initial_subspace!(workspace.work, initial_subspace)
@@ -249,12 +239,11 @@ function _feast_symmetric_real(A::AbstractMatrix{T},
     factor_cache = _feast_factor_cache(A, 0)
     current_slot = 1
     rhs_real = Matrix{T}(undef, N, M0)
+    solve_buffers = _feast_factor_buffers(A, rhs_real, solver_is_direct)
     rhs_complex = solver_is_direct ? Matrix{Complex{T}}(undef, 0, 0) :
                                      Matrix{Complex{T}}(undef, N, M0)
 
-    # The kernel issues at most (ne solves + 4 multiplies + 1 factorize) jobs per
-    # refinement loop; the bound just stops a malformed state machine spinning.
-    max_rci_iterations = max(fpm[2], 1) * 4 * (fpm[4] + 2) + 64
+    max_rci_iterations = 1
     rci_iterations = 0
     completed = false
 
@@ -270,6 +259,7 @@ function _feast_symmetric_real(A::AbstractMatrix{T},
                     workspace.Aq, workspace.Sq, fpm, epsout, loop,
                     Emin, Emax, M0, workspace.lambda, workspace.q,
                     mode, workspace.res, info; state=rci_state)
+        rci_iterations == 1 && (max_rci_iterations = _feast_rci_job_budget(rci_state.ne, fpm[4]))
 
         if ijob[] == Int(Feast_RCI_DONE)
             completed = true
@@ -281,6 +271,7 @@ function _feast_symmetric_real(A::AbstractMatrix{T},
                 try
                     _feast_mixed_factorize!(mixed_workspace, Ze[], fpm[50], fpm[51])
                 catch err
+                    _feast_is_interrupt(err) && rethrow()
                     @debug "Mixed factorization failed" exception=err
                     info[] = Int(Feast_ERROR_LAPACK)
                     break
@@ -304,6 +295,7 @@ function _feast_symmetric_real(A::AbstractMatrix{T},
                                            _feast_shifted_complex(A, B, Ze[]),
                                            !store_factors)
                 catch err
+                    _feast_is_interrupt(err) && rethrow()
                     @debug "Shifted factorization failed" shift=Ze[] exception=err
                     info[] = Int(Feast_ERROR_LAPACK)
                     break
@@ -315,6 +307,7 @@ function _feast_symmetric_real(A::AbstractMatrix{T},
                 try
                     _feast_mixed_solve!(workspace.workc, mixed_workspace, Ze[], rci_state.Q0, fpm[50], fpm[51])
                 catch err
+                    _feast_is_interrupt(err) && rethrow()
                     @debug "Mixed solve failed" exception=err
                     info[] = Int(Feast_ERROR_LAPACK)
                     break
@@ -349,10 +342,10 @@ function _feast_symmetric_real(A::AbstractMatrix{T},
                     break
                 end
                 solution = view(workspace.workc, :, 1:active)
-                copyto!(solution, rhs_block)
                 try
-                    _feast_factor_solve!(factor, solution)
+                    _feast_factor_solve!(solution, factor, rhs_block, solve_buffers, fpm[50] == 1)
                 catch err
+                    _feast_is_interrupt(err) && rethrow()
                     @debug "Shifted solve failed" shift=Ze[] exception=err
                     info[] = Int(Feast_ERROR_LAPACK)
                     break
@@ -362,7 +355,7 @@ function _feast_symmetric_real(A::AbstractMatrix{T},
                 success = _feast_shifted_solve!(workspace.workc, rhs_complex,
                                                 A, B, Ze[], active,
                                                 _feast_inner_tol(adaptive_tol, tol_value,
-                                                                 epsout[], loop[]),
+                                                                 _feast_new_probes(rci_state), N),
                                                 solver_maxiter, solver_restart; workspace=krylov_workspace,
                                                 trial=workspace.work)
                 if !success
@@ -392,8 +385,9 @@ function _feast_symmetric_real(A::AbstractMatrix{T},
     # the last outstanding request asked for, and lambda/q are mid-iteration.
     # Reporting those as results would hand back garbage under an error code.
     M = completed ? mode[] : 0
-    return FeastResult{T, T}(workspace.lambda[1:M], workspace.q[:, 1:M], M,
-                             workspace.res[1:M], info[], epsout[], loop[])
+    result = FeastResult{T, T}(workspace.lambda[1:M], workspace.q[:, 1:M], M,
+                               workspace.res[1:M], info[], epsout[], loop[])
+    return _feast_report(result, fpm, N, M0, Emin, Emax)
 end
 
 # The completed half contour stores z[1:h] followed by their exact conjugates.
@@ -448,7 +442,7 @@ function _feast_hermitian_complex(A::AbstractMatrix{Complex{T}},
     tol_value = solver_tol == 0.0 ? T(10.0^(-fpm[3])) : T(solver_tol)
     # Only the default tolerance is adapted; an explicit request is obeyed.
     adaptive_tol = solver_tol == 0.0
-    krylov_workspace = !solver_is_direct ? _feast_krylov_workspace(N, T, solver_restart) : nothing
+    krylov_workspace = !solver_is_direct ? _feast_krylov_workspace(N, T, solver_restart, adaptive_tol) : nothing
 
     workspace = FeastWorkspaceComplex{T}(N, M0)
     _feast_initial_subspace!(workspace.workc, initial_subspace)
@@ -468,9 +462,9 @@ function _feast_hermitian_complex(A::AbstractMatrix{Complex{T}},
     # feast_hrci! hands the trial subspace over in workc and expects the solved
     # system back in the same buffer, so the right-hand side needs its own room.
     rhs = Matrix{Complex{T}}(undef, N, M0)
+    solve_buffers = _feast_factor_buffers(A, rhs, solver_is_direct)
 
-    # Hermitian RCI explicitly solves both halves of the public half contour.
-    max_rci_iterations = max(fpm[2], 1) * 8 * (fpm[4] + 2) + 64
+    max_rci_iterations = 1
     rci_iterations = 0
     completed = false
 
@@ -486,6 +480,7 @@ function _feast_hermitian_complex(A::AbstractMatrix{Complex{T}},
                     workspace.zAq, workspace.zSq, fpm, epsout, loop,
                     Emin, Emax, M0, workspace.lambda, workspace.q,
                     mode, workspace.res, info; state=rci_state)
+        rci_iterations == 1 && (max_rci_iterations = _feast_rci_job_budget(rci_state.ne, fpm[4]))
 
         if ijob[] == Int(Feast_RCI_DONE)
             completed = true
@@ -497,6 +492,7 @@ function _feast_hermitian_complex(A::AbstractMatrix{Complex{T}},
                 try
                     _feast_mixed_factorize!(mixed_workspace, Ze[], fpm[50], fpm[51])
                 catch err
+                    _feast_is_interrupt(err) && rethrow()
                     @debug "Mixed factorization failed" exception=err
                     info[] = Int(Feast_ERROR_LAPACK)
                     break
@@ -529,6 +525,7 @@ function _feast_hermitian_complex(A::AbstractMatrix{Complex{T}},
                                            _feast_shifted_complex(A, B, Ze[]),
                                            !store_factors)
                 catch err
+                    _feast_is_interrupt(err) && rethrow()
                     @debug "Shifted factorization failed" shift=Ze[] exception=err
                     info[] = Int(Feast_ERROR_LAPACK)
                     break
@@ -540,6 +537,7 @@ function _feast_hermitian_complex(A::AbstractMatrix{Complex{T}},
                 try
                     _feast_mixed_solve!(workspace.workc, mixed_workspace, Ze[], rci_state.Q0, fpm[50], fpm[51])
                 catch err
+                    _feast_is_interrupt(err) && rethrow()
                     @debug "Mixed solve failed" exception=err
                     info[] = Int(Feast_ERROR_LAPACK)
                     break
@@ -568,8 +566,10 @@ function _feast_hermitian_complex(A::AbstractMatrix{Complex{T}},
                     break
                 end
                 try
-                    _feast_factor_solve!(solution, solve_adjoint ? adjoint(factor) : factor, rhs_block)
+                    _feast_factor_solve!(solution, solve_adjoint ? adjoint(factor) : factor,
+                                         rhs_block, solve_buffers, fpm[50] == 1)
                 catch err
+                    _feast_is_interrupt(err) && rethrow()
                     @debug "Shifted solve failed" shift=Ze[] exception=err
                     info[] = Int(Feast_ERROR_LAPACK)
                     break
@@ -579,7 +579,7 @@ function _feast_hermitian_complex(A::AbstractMatrix{Complex{T}},
                 success = _feast_shifted_solve!(workspace.workc, rhs, A, B, Ze[],
                                                 active,
                                                 _feast_inner_tol(adaptive_tol, tol_value,
-                                                                 epsout[], loop[]),
+                                                                 _feast_new_probes(rci_state), N),
                                                 solver_maxiter,
                                                 solver_restart; workspace=krylov_workspace,
                                                 trial=workspace.workc)
@@ -607,22 +607,26 @@ function _feast_hermitian_complex(A::AbstractMatrix{Complex{T}},
     end
 
     M = completed ? mode[] : 0
-    return FeastResult{T, Complex{T}}(workspace.lambda[1:M], workspace.q[:, 1:M],
-                                      M, workspace.res[1:M], info[], epsout[],
-                                      loop[])
+    result = FeastResult{T, Complex{T}}(workspace.lambda[1:M], workspace.q[:, 1:M],
+                                        M, workspace.res[1:M], info[], epsout[],
+                                        loop[])
+    return _feast_report(result, fpm, N, M0, Emin, Emax)
 end
 
 # All probes are Rademacher vectors. Accumulate their inner products and the
 # weighted trace in at least Float64, independently of the solve precision.
 function _feast_count_sweep(A, B, contour, probes, rhs, multiplicity)
-    X = similar(rhs)
+    # The direct solve leaves its RHS intact. Only the solution must be
+    # complex when the pencil and the probes are real.
+    X = similar(rhs, eltype(contour.Zne))
+    solve_buffers = _feast_factor_buffers(A, rhs)
     R = promote_type(Float64, real(eltype(X)))
     total = zero(R)
     factor = nothing
-    for (z, weight) in zip(contour.Zne, contour.Wne)
+    for e in eachindex(contour.Zne, contour.Wne)
+        z, weight = contour.Zne[e], contour.Wne[e]
         factor = _feast_refactorize(factor, _feast_shifted_complex(A, B, z), true)
-        copyto!(X, rhs)
-        _feast_factor_solve!(factor, X)
+        _feast_factor_solve!(X, factor, rhs, solve_buffers, e == 1)
         trace_probe = zero(Complex{R})
         @inbounds for i in eachindex(probes, X)
             trace_probe += real(probes[i]) * X[i]
@@ -649,7 +653,10 @@ The estimate is Hutchinson's trace estimator applied to the spectral projector
 `P = (1/2πi) ∮ (zB - A)⁻¹ B dz`, whose trace is exactly the eigenvalue count.
 It costs one contour sweep with `nprobe` right-hand sides — comparable to a
 single refinement loop, and far cheaper than discovering the problem by
-exhausting the loop budget.
+exhausting the loop budget. When the eigensolver uses a built-in Zolotarev
+filter, estimation uses a 16-point Gauss–Legendre half-contour. Its response
+decays away from the interval, so distant eigenvalues contribute very little.
+Custom nodes and weights are used as supplied.
 
 Accuracy improves as the count grows: the relative error scales like
 `sqrt(2M/nprobe)/M`, so a handful of probes place a large count within a few
@@ -678,12 +685,9 @@ function feast_estimate_count(A::AbstractMatrix, interval::Tuple{Real,Real};
     # Match the public solver's storage/type normalization, including wrappers
     # backed by sparse matrices and pencils with mixed coefficient types.
     ET = B === nothing ? float(eltype(A)) : float(promote_type(eltype(A), eltype(B)))
+    A, B = _materialize_pencil(A, B)
+    B === nothing || (B = _materialize_matrix_eltype(B, ET))
     A = _materialize_matrix_eltype(A, ET)
-    B = B === nothing ? nothing : _materialize_matrix_eltype(B, ET)
-    if B !== nothing && (A isa SparseMatrixCSC) != (B isa SparseMatrixCSC)
-        A = Matrix(A)
-        B = Matrix(B)
-    end
     RT = real(ET)
     Emin, Emax = RT(interval[1]), RT(interval[2])
     Emin < Emax || throw(ArgumentError("interval must satisfy Emin < Emax"))
@@ -691,6 +695,12 @@ function feast_estimate_count(A::AbstractMatrix, interval::Tuple{Real,Real};
     contour = feast_get_custom_contour(RT, params)
     multiplicity = 2
     if contour === nothing
+        # The Zolotarev filter tends to a nonzero constant. Its trace can
+        # grow like N even for an empty interval. Use a decaying projector
+        # for counting only, leaving the solve's filter and parameters intact.
+        if params[16] == 2
+            params[16], params[2], params[18] = 0, 16, 100
+        end
         contour = feast_contour(Emin, Emax, params)
     else
         # Interval half-contours occupy one side of the real axis. A supplied
@@ -710,7 +720,7 @@ function feast_estimate_count(A::AbstractMatrix, interval::Tuple{Real,Real};
         V[i] = rand(rng, Bool) ? one(RT) : -one(RT)
     end
 
-    rhs = B === nothing ? Matrix{Complex{RT}}(V) : Matrix{Complex{RT}}(B * V)
+    rhs = B === nothing ? V : B * V
     return _feast_count_sweep(A, B, contour, V, rhs, multiplicity)
 end
 
@@ -729,20 +739,15 @@ function feast_estimate_count(A::AbstractMatrix, center::Complex, radius::Real;
     size(A) == (N, N) || throw(ArgumentError("A must be square"))
     B === nothing || size(B) == size(A) || throw(DimensionMismatch("B must match A"))
     nprobe > 0 || throw(ArgumentError("nprobe must be positive"))
-    params = copy(_ensure_feast_parameters(fpm))
+    params = _ensure_feast_parameters(fpm)
     feastdefault!(params)
     (; A_exec, B_exec, center_exec, radius_exec) = _feast_prepare_general_matrices(A, B, center, radius)
     T = real(eltype(A_exec))
     contour = feast_get_custom_contour(T, params)
     contour === nothing && (contour = feast_gcontour(center_exec, radius_exec, params))
-    # Match mixed dense/sparse pencils to a common storage just as interval
-    # count estimation does; ordinary solver validation still applies later.
-    if B_exec !== nothing && (A_exec isa SparseMatrixCSC) != (B_exec isa SparseMatrixCSC)
-        A_exec, B_exec = Matrix(A_exec), Matrix(B_exec)
-    end
     p = min(nprobe, N)
     rng = MersenneTwister(hash((N, p, :feast_general_count)))
     probes = Complex{T}.(rand(rng, (-one(T), one(T)), N, p))
-    rhs = B_exec === nothing ? copy(probes) : B_exec * probes
+    rhs = B_exec === nothing ? probes : B_exec * probes
     return _feast_count_sweep(A_exec, B_exec, contour, probes, rhs, 1)
 end

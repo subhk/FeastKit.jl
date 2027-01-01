@@ -701,7 +701,7 @@ feastdefault!(fpm::Vector{Int})
 Set common FeastKit parameters with user-friendly names.
 
 ```julia
-feast_set_defaults!(fpm; print_level=1, integration_points=8, 
+feast_set_defaults!(fpm; print_level=0, integration_points=8,
                    tolerance_exp=12, max_refinement=20)
 ```
 
@@ -812,7 +812,7 @@ FeastKit functions return status codes in `result.info`:
 | 2 | `Feast_ERROR_M0` | Invalid or saturated subspace; increase M0 or narrow the region |
 | 3 | `Feast_ERROR_EMIN_EMAX` | Invalid search interval |
 | 4 | `Feast_ERROR_EMID_R` | Invalid center/radius for complex problems |
-| 5 | `Feast_ERROR_NO_CONVERGENCE` | No convergence achieved |
+| 5 | `Feast_ERROR_NO_CONVERGENCE` | No convergence achieved; increase M0 or the number of refinement loops |
 | 6 | `Feast_ERROR_MEMORY` | Memory allocation failed |
 | 7 | `Feast_ERROR_INTERNAL` | Internal error |
 | 8 | `Feast_ERROR_LAPACK` | Linear algebra error |
@@ -840,7 +840,7 @@ The `fpm` parameter array controls FeastKit behavior:
 
 | Index | Parameter | Default | Description |
 |-------|-----------|---------|-------------|
-| `fpm[1]` | Print level | 0 | 0=silent, 1=summary, negative=write to file |
+| `fpm[1]` | Print level | 0 | 0=silent, 1=print a summary of the solve, -k=append it to the file `feastk.log` |
 | `fpm[2]` | Integration points | 8 | Symmetric/Hermitian half-contour node count |
 | `fpm[3]` | Tolerance exponent | 12 | Convergence: 10^(-fpm[3]) |
 | `fpm[4]` | Max iterations | 20 | Maximum refinement loops |
@@ -849,13 +849,15 @@ The `fpm` parameter array controls FeastKit behavior:
 | `fpm[10]` | Factorization cache | 1 | 1=store direct factorizations, 0=recompute |
 | `fpm[16]` | Integration type | 0 | 0=Gauss, 1=Trapezoidal, 2=Zolotarev |
 | `fpm[18]` | Ellipse ratio | 100 | Aspect ratio × 100 |
+| `fpm[19]` | Ellipse rotation | 0 | Angle in degrees, general contours only |
 | `fpm[42]` | Mixed precision | 0 | 1=serial dense Float64 residual inverse iteration with Float32 correction solves |
 
 The precision-aware `feast_tolerance(fpm, Float32)` replaces a target below
 `eps(Float32)` (including the default) by `sqrt(eps(Float32))`; `fpm[7]` is a legacy slot, not its active stopping
 control. Interval solvers accept any positive number of half-contour points. For
 Gauss, counts above 20 must be one of 24, 32, 40, 48, or 56; Zolotarev is
-tabulated for 1-8, 10, 12, and 16 points. General
+tabulated for 1-8, 10, 12, and 16 points. A single point gives so flat a filter
+that a solve can need more than the default 20 refinement loops. General
 full contours require at least 2 points; Gauss counts above 40 must be one of
 48, 64, 80, 96, or 112. See [Problem Setup](problem_setup.md) for the distinction
 between outer parameters and inner-solver tolerances.
@@ -868,6 +870,17 @@ absent from the initial guess. The sweep counts toward `fpm[4]`; exhausting that
 budget before verification/refinement finishes reports non-convergence, not
 success. As with a random initial subspace, this is not a certified eigenvalue
 count.
+
+The remaining entries exist for compatibility with Fortran FEAST and have no
+effect. `fpm[13]`, `fpm[14]`, `fpm[40]`, and `fpm[43]` ask for features that
+FeastKit does not implement, so setting one of them logs a warning. Use
+`feast_estimate_count` for a count estimate (`fpm[14]=2` in Fortran) and
+`solver=:gmres` for iterative solves (`fpm[43]=1`).
+
+Solvers keep no state in `fpm`. A vector passed as the `fpm` keyword is left
+unchanged; the positional drivers only fill in its unset entries. Concurrent
+solves can share one vector, except inside `with_custom_contour`, which
+registers its contour there.
 
 **Setting parameters:**
 ```@example apifpm

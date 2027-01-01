@@ -1,5 +1,4 @@
-# Vertices of the boundary polygon that decides membership for the built-in
-# circle and ellipse (see `feast_ellipse`).
+# Boundary samples used for distance and filter-response estimates.
 const _FEAST_SHAPE_BOUNDARY_POINTS = 4096
 
 """
@@ -45,17 +44,14 @@ function feast_ellipse(center::Number, a::Real, b::Real;
         nodes[j] = c + rot * complex(aa * cos(θ), bb * sin(θ))
         weights[j] = rot * complex(bb * cos(θ), aa * sin(θ)) / n
     end
-    # Membership is decided by the ellipse, not by the polygon through the
-    # quadrature nodes: that polygon cuts off a sliver of relative width
-    # 1 - cos(π/n) which the filter still captures. A fine boundary polygon
-    # makes the difference negligible (3e-7 of the semiaxes).
+    # Keep sampled vertices for filter diagnostics and exact geometry for membership.
     m = max(n, _FEAST_SHAPE_BOUNDARY_POINTS)
     boundary = Vector{Complex{T}}(undef, m)
     for j in 1:m
         θ = 2R(π) * ((R(j) - R(0.5)) / m)
         boundary[j] = c + rot * complex(aa * cos(θ), bb * sin(θ))
     end
-    return FeastContour{T}(nodes, weights, boundary)
+    return FeastContour{T}(nodes, weights, boundary, _FeastEllipse{T}(center, a, b, rotation))
 end
 
 """

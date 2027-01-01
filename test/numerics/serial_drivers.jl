@@ -1,6 +1,17 @@
 using Test, FeastKit, LinearAlgebra, SparseArrays, Logging
 
 @testset "Serial driver regressions" begin
+    @testset "One quadrature point still allows all refinements" begin
+        d = [0.7; fill(1.05, 9)]
+        opts = (; M0=3, quadrature_points=1, maxiter=90)
+        for r in (feast(diagm(d), (-1., 1.); opts...),
+                  feast(spdiagm(d), (-1., 1.); opts...),
+                  feast_banded(reshape(d, 1, :), 0, (-1., 1.); opts...))
+            @test r.converged && r.values ≈ [0.7]
+            @test r.loop <= opts.maxiter
+        end
+    end
+
     @testset "Scale-invariant custom contour $T scale=$scale" for T in (Float32, Float64),
             scale in (T(1e-8), T(1e-16), one(T), T(1e8))
         f = feastinit().fpm

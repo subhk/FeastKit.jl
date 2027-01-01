@@ -17,7 +17,7 @@ mutable struct ParallelFeastState{T<:Real}
     current_point::Int
     total_points::Int
 
-    # Parallel computation results storage (complex to match pfeast_solve_single_point return type)
+    # Parallel computation results storage
     moment_contributions::Vector{Tuple{Matrix{Complex{T}}, Matrix{Complex{T}}}}
 
     # Worker management
@@ -26,9 +26,8 @@ mutable struct ParallelFeastState{T<:Real}
     kernel::FeastSRCIState{T}
     kernel_job::Int
     contour_solutions::Vector{Matrix{Complex{T}}}
-    # Shifted factorizations for the contour points, made on the first sweep of
-    # a solve and kept until it is done: a vector of factors, or a
-    # `_PFeastDistributedFactors` whose factors live on the workers.
+    # A vector of cached or on-demand factors, or handles to worker storage.
+    store_factors::Bool
     factors::Any
     factor_key::Tuple{UInt,UInt}
     # Whether `work` holds the caller's starting subspace on initialization
@@ -60,6 +59,7 @@ mutable struct ParallelFeastState{T<:Real}
             FeastSRCIState{T}(),
             -1,
             Matrix{Complex{T}}[],
+            true,
             nothing,
             (UInt(0), UInt(0)),
             true                                   # user_subspace
@@ -124,6 +124,7 @@ function pfeast_srci!(state::ParallelFeastState{T}, N::Int,
             fpm[5] = old_initial
         end
         if state.kernel_job != Int(Feast_RCI_DONE)
+            state.store_factors = fpm[10] == 1
             state.contour_points = copy(state.kernel.Zne)
             state.contour_weights = copy(state.kernel.Wne)
             state.total_points = length(state.contour_points)
@@ -162,63 +163,59 @@ function pfeast_srci!(state::ParallelFeastState{T}, N::Int,
     return nothing
 end
 
-# Factorize (z*B - A) for each node, optionally threaded over the nodes.
-function _pfeast_rci_factorize(A, B, nodes, threaded::Bool)
-    f1 = lu(nodes[1] * B - A)
+# Fallback for structured or mixed storage accepted by the RCI adapter.
+function _pfeast_factorize_contour(A::AbstractMatrix, B::Union{AbstractMatrix,Nothing}, nodes, threaded::Bool)
+    shifts = _PFeastUncachedFactors(A, B, nodes)
+    f1 = shifts[1]
     factors = Vector{typeof(f1)}(undef, length(nodes))
     factors[1] = f1
     if threaded && Threads.nthreads() > 1 && length(nodes) > 1
         _with_single_blas_thread() do
             Threads.@threads for e in 2:length(nodes)
-                factors[e] = lu(nodes[e] * B - A)
+                factors[e] = shifts[e]
             end
         end
     else
         for e in 2:length(nodes)
-            factors[e] = lu(nodes[e] * B - A)
+            factors[e] = shifts[e]
         end
     end
     return factors
 end
 
-# On a worker: solve with each of its stored factorizations.
+# The state already owns a solution block per point. A worker similarly
+# needs one output per point to return to the coordinator. If LU promotes
+# the inputs, widen once per chunk and reuse the same solve scratch.
+function _pfeast_rci_solve_points!(solutions, factors, rhs, points)
+    buffers = nothing
+    for e in points
+        factor = factors[e]
+        if e == first(points) && eltype(factor) !== eltype(rhs)
+            src = similar(rhs, eltype(factor))
+            buffers = (; src, dest=similar(src))
+        end
+        _feast_factor_solve!(solutions[e], factor, rhs, buffers, e == first(points))
+    end
+    return solutions
+end
+
 function _pfeast_rci_solve_chunk(factors::Future, rhs::AbstractMatrix)
     owned = fetch(factors)
     owned isa Exception && throw(owned)
-    return [Matrix{eltype(rhs)}(f \ rhs) for f in owned]
+    solutions = [similar(rhs) for _ in eachindex(owned)]
+    return _pfeast_rci_solve_points!(solutions, owned, rhs, eachindex(owned))
 end
 
-# The factorizations of one solve, made once on its first sweep. They depend on
-# A and B, so a state reused for another pencil (or a new solve, see
-# `pfeast_srci!`) factorizes again.
+# Prepare the pencil once per solve, respecting the cache policy recorded
+# at initialization. A new pencil or a new solve releases previous storage.
 function _pfeast_rci_factors!(state::ParallelFeastState, A, B)
     key = (objectid(A), objectid(B))
     state.factors !== nothing && state.factor_key == key && return state.factors
     _pfeast_release_factors!(state)
     nodes = state.contour_points
-    state.factors = if !(state.use_threads && Threads.nthreads() > 1) &&
-                       _distributed_backend_ready()
-        pids = workers()[1:min(length(workers()), length(nodes))]
-        Distributed.remotecall_eval(Main, pids, :(using FeastKit))
-        chunks = distribute_contour_points(length(nodes), length(pids))
-        futures = Future[]
-        try
-            for (pid, chunk) in zip(pids, chunks)
-                push!(futures, remotecall(_pfeast_rci_factorize, pid, A, B, nodes[chunk], false))
-            end
-            for (pid, future) in zip(pids, futures)
-                failure = remotecall_fetch(_pfeast_remote_failure, pid, future)
-                failure === nothing ||
-                    error("Shifted factorization failed on worker $pid: $failure")
-            end
-        catch
-            foreach(finalize, futures)
-            rethrow()
-        end
-        _PFeastDistributedFactors(pids, chunks, futures)
-    else
-        _pfeast_rci_factorize(A, B, nodes, state.use_threads)
-    end
+    distributed = !(state.use_threads && Threads.nthreads() > 1) && _distributed_backend_ready()
+    state.factors = _pfeast_prepare_factors(A, B, nodes, state.use_threads,
+                                            distributed, state.store_factors)
     state.factor_key = key
     return state.factors
 end
@@ -229,27 +226,39 @@ function _pfeast_release_factors!(state::ParallelFeastState)
     return state
 end
 
-# Store both legacy reduced moments and the full solved subspace. The latter
-# is essential: moments alone cannot reconstruct eigenvectors in the original
-# space when the initial trial basis is not already an invariant subspace.
-function _pfeast_store_point!(state::ParallelFeastState, e::Int, work, Y)
+# Retain the legacy reduced moments alongside the full solved subspace.
+# All points use the same complex copy of the real trial block for BLAS.
+function _pfeast_rci_moments!(state, e, trial)
     z = state.contour_points[e]
     w = state.contour_weights[e]
-    moment = transpose(work) * Y
-    state.moment_contributions[e] = (2 * w .* moment, 2 * w * z .* moment)
-    copyto!(state.contour_solutions[e], Y)
+    m = size(trial, 2)
+    moments = state.moment_contributions
+    if !isassigned(moments, e) || size(moments[e][1]) != (m, m)
+        moments[e] = (similar(trial, m, m), similar(trial, m, m))
+    end
+    first_moment, second_moment = moments[e]
+    mul!(first_moment, transpose(trial), state.contour_solutions[e])
+    @. second_moment = (2 * w * z) * first_moment
+    first_moment .*= 2 * w
     return nothing
+end
+
+function _pfeast_rci_local!(state, factors, rhs, trial, points)
+    _pfeast_rci_solve_points!(state.contour_solutions, factors, rhs, points)
+    for e in points
+        _pfeast_rci_moments!(state, e, trial)
+    end
 end
 
 """
     pfeast_compute_all_contour_points!(state, A, B, work, M0)
 
 Solve `(z*B - A) Y = B*work` at every contour point of `state` and store the
-solutions for [`pfeast_srci!`](@ref). The shifted systems are factorized on the
-first call of a solve and reused for the rest of it, so `A` and `B` must not
-change in between. With `state.use_threads` the points are threaded; otherwise,
-when Distributed workers are available, each worker factorizes and keeps its
-share of the points, and a sweep sends it only `B*work`.
+solutions for [`pfeast_srci!`](@ref). By default the first sweep caches the
+shifted factorizations. Set `fpm[10] = 0` before initialization to recompute
+each shift on every sweep. Keep `A` and `B` fixed throughout a solve. Threads
+or Distributed workers can process shifts in parallel. Each worker receives
+the pencil once and only `B*work` on subsequent sweeps.
 """
 function pfeast_compute_all_contour_points!(state::ParallelFeastState{T},
                                            A::AbstractMatrix{T}, B::AbstractMatrix{T},
@@ -257,6 +266,7 @@ function pfeast_compute_all_contour_points!(state::ParallelFeastState{T},
     ne = state.total_points
     factors = _pfeast_rci_factors!(state, A, B)
     rhs = Matrix{Complex{T}}(B * work)
+    trial = Matrix{Complex{T}}(work)
     if factors isa _PFeastDistributedFactors
         pending = Future[]
         try
@@ -266,22 +276,26 @@ function pfeast_compute_all_contour_points!(state::ParallelFeastState{T},
             end
             for (chunk, future) in zip(factors.chunks, pending)
                 for (e, Y) in zip(chunk, fetch(future))
-                    _pfeast_store_point!(state, e, work, Y)
+                    copyto!(state.contour_solutions[e], Y)
+                    _pfeast_rci_moments!(state, e, trial)
                 end
             end
+        catch
+            # On-demand factorization failures surface during the sweep.
+            _pfeast_release_factors!(state)
+            rethrow()
         finally
             foreach(finalize, pending)
         end
-    elseif state.use_threads && Threads.nthreads() > 1
+    elseif state.use_threads && Threads.nthreads() > 1 && ne > 1
+        chunks = collect(Iterators.partition(1:ne, cld(ne, Threads.nthreads())))
         _with_single_blas_thread() do
-            Threads.@threads for e in 1:ne
-                _pfeast_store_point!(state, e, work, Matrix{Complex{T}}(factors[e] \ rhs))
+            Threads.@threads for i in eachindex(chunks)
+                _pfeast_rci_local!(state, factors, rhs, trial, chunks[i])
             end
         end
     else
-        for e in 1:ne
-            _pfeast_store_point!(state, e, work, Matrix{Complex{T}}(factors[e] \ rhs))
-        end
+        _pfeast_rci_local!(state, factors, rhs, trial, 1:ne)
     end
     return nothing
 end
@@ -305,14 +319,12 @@ function feast_parallel(A::AbstractMatrix{T}, B::AbstractMatrix{T},
     
     Emin, Emax = interval
     N = size(A, 1)
-    
-    # Initialize Feast parameters
-    if fpm === nothing
-        fpm = zeros(Int, 64)
-        feastinit!(fpm)
-    end
-    fpm = fpm isa FeastParameters ? fpm.fpm : fpm
-    feastdefault!(fpm)
+    size(A, 2) == N || throw(ArgumentError("Matrix A must be square"))
+    size(B) == (N, N) || throw(ArgumentError("Matrix B must match size of A"))
+    issymmetric(A) || throw(ArgumentError("Matrix A must be symmetric"))
+    issymmetric(B) || throw(ArgumentError("Matrix B must be symmetric positive definite"))
+
+    fpm = feastdefault!(_ensure_feast_parameters(fpm))
     check_feast_srci_input(N, M0, Emin, Emax, fpm)
     
     # Create parallel state. It starts from the kernel's default subspace, as
@@ -341,11 +353,11 @@ function feast_parallel(A::AbstractMatrix{T}, B::AbstractMatrix{T},
         elseif state.ijob == Int(Feast_RCI_MULT_A)
             # Automatically compute A*q for residual calculation
             M = state.mode
-            work[:, 1:M] .= A * q[:, 1:M]
+            mul!(view(work, :, 1:M), A, view(q, :, 1:M))
             
         elseif state.ijob == Int(Feast_RCI_MULT_B)
             M = state.mode
-            work[:, 1:M] .= B * q[:, 1:M]
+            mul!(view(work, :, 1:M), B, view(q, :, 1:M))
 
         elseif state.ijob == Int(Feast_RCI_DONE)
             break
@@ -354,8 +366,9 @@ function feast_parallel(A::AbstractMatrix{T}, B::AbstractMatrix{T},
     
     # Extract results
     M = state.mode
-    return FeastResult{T, T}(lambda[1:M], q[:, 1:M], M, res[1:M], 
-                           state.info, state.epsout, state.loop)
+    result = FeastResult{T, T}(lambda[1:M], q[:, 1:M], M, res[1:M],
+                               state.info, state.epsout, state.loop)
+    return _feast_report(result, fpm, N, M0, Emin, Emax)
 end
 
 # Extended RCI job types for parallel operation

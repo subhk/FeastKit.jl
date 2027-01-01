@@ -69,13 +69,15 @@ function MPIFeastState{T}(comm, rank::Int, nranks::Int, N::Int, M0::Int,
                             false, 0, zero(T), 0)
 end
 
-# Runtime queries the extension implements. `_mpi_initialized` is called from
-# __init__; the others back `feast_parallel_info`.
+# Runtime queries for backend selection and capability reporting. Check at
+# call time, since MPI can be initialized or finalized after loading FeastKit.
 function _mpi_initialized end
+function _mpi_finalized end
 function _mpi_world_comm end
 function _mpi_comm_rank end
 function _mpi_comm_size end
 function _mpi_auto_sizing end
+function _mpi_prepare_inputs end
 
 # Driver entry points implemented by FeastKitMPIExt.
 function mpi_feast end

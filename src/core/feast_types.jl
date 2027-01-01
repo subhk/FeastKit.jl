@@ -158,8 +158,12 @@ mutable struct FeastSRCIState{T<:Real}
     lambda_tmp::Vector{T}
     residual::Vector{T}
     res_scale::T                  # Search-region magnitude that residuals are relative to
+    row_norms::Vector{T}          # Estimated row norms of A before projection
     keep::Vector{Bool}            # Genuine (non-spurious) marks for the in-region pairs
     empty_dist::T                 # Nearest Ritz distance at the last M == 0 loop; < 0 if none
+    max_filter_gain::T            # Strongest column response when testing for an empty interval
+    sweeps::Int                   # Contour sweeps since Q0 was filled with random probes
+    probes::Int                   # ... and how many of its columns that were
     # Converged pairs of a caller's seed, kept while the completeness check runs
     seed_M::Int
     seed_lambda::Vector{T}
@@ -172,7 +176,7 @@ mutable struct FeastSRCIState{T<:Real}
                Matrix{T}(undef, 0, 0), Matrix{Complex{T}}(undef, 0, 0),
                Matrix{T}(undef, 0, 0), Matrix{T}(undef, 0, 0),
                FEAST_PHASE_IDLE, 0, 0, 0, false,
-               Int[], Matrix{T}(undef, 0, 0), T[], T[], one(T), Bool[], -one(T),
+               Int[], Matrix{T}(undef, 0, 0), T[], T[], one(T), T[], Bool[], -one(T), zero(T), 0, 0,
                0, T[], Matrix{T}(undef, 0, 0), T[], zero(T))
     end
 end
@@ -204,8 +208,11 @@ mutable struct FeastHRCIState{T<:Real}
     residual::Vector{Complex{T}}
     checked_subspace::Bool
     res_scale::T
+    row_norms::Vector{T}
     keep::Vector{Bool}
     empty_dist::T
+    sweeps::Int
+    probes::Int
     seed_M::Int
     seed_lambda::Vector{T}
     seed_q::Matrix{Complex{T}}
@@ -218,9 +225,51 @@ mutable struct FeastHRCIState{T<:Real}
                Matrix{Complex{T}}(undef, 0, 0), Matrix{Complex{T}}(undef, 0, 0),
                FEAST_PHASE_IDLE, 0, 0, 0, zero(T), 0, Int[],
                Matrix{Complex{T}}(undef, 0, 0), T[], Complex{T}[], false,
-               one(T), Bool[], -one(T), 0, T[], Matrix{Complex{T}}(undef, 0, 0), T[], zero(T))
+               one(T), T[], Bool[], -one(T), 0, 0, 0, T[], Matrix{Complex{T}}(undef, 0, 0), T[], zero(T))
     end
 end
+
+# The search of a general solve for enclosed eigenvectors: its contour filter ρ, and
+# what the sweeps have made of the random probes it started from. They show whether
+# an eigenvector is still missing (see `_feast_follow_probes!`).
+mutable struct _FeastSearch{T<:Real}
+    Zne::Vector{Complex{T}}       # nodes and weights of the filter
+    Wne::Vector{Complex{T}}
+    radius::T                     # of the region
+    boundary::Vector{Complex{T}}
+    edge::Vector{Complex{T}}      # finite values of the filter along the boundary
+    floor::T                      # lower bound of its magnitude inside
+    image::Matrix{Complex{T}}     # the filtered probes, divided by `floor` after each sweep
+    share::T                      # least share in it of an enclosed eigenvector
+    hidden::T                     # most that a missing one can have
+    lost::T                       # part of the image that was given up
+    needed::Int                   # pairs inside that account for the rest
+    members::Int                  # pairs that have to stay, as the image no longer shows them
+    sweeps::Int                   # that these probes have been through
+    drowned::Bool                 # do rounding errors hide what is left of them?
+    # Leading trial vectors that span the Ritz vectors inside instead of being these
+    # (`_FeastRitzBlock`), if any: what each can have of a missing eigenvector, the errors
+    # of the block, and the Ritz vectors in terms of it.
+    parts::Vector{T}
+    errors::Vector{T}
+    mix::Matrix{Complex{T}}
+end
+
+# Orthonormal basis Z of the Ritz vectors inside, if these are nearly dependent, and
+# nothing (no columns) otherwise. The projected problem says A*Z ≈ B*Z*S with an upper
+# triangular S. The `errors` of that are its singular values, the least first, and the
+# `parts` tell how much of an enclosed eigenvector that is missing each vector of Z can
+# have (`_feast_judge_block`).
+struct _FeastRitzBlock{T<:Real}
+    Z::Matrix{Complex{T}}
+    S::Matrix{Complex{T}}
+    errors::Vector{T}
+    parts::Vector{T}
+end
+_FeastRitzBlock{T}(Z, S) where T<:Real =
+    _FeastRitzBlock{T}(Z, S, fill(T(Inf), size(Z, 2)), ones(T, size(Z, 2)))
+_FeastRitzBlock{T}() where T<:Real =
+    _FeastRitzBlock{T}(Matrix{Complex{T}}(undef, 0, 0), Matrix{Complex{T}}(undef, 0, 0))
 
 """
     FeastGRCIState{T<:Real}
@@ -243,31 +292,29 @@ mutable struct FeastGRCIState{T<:Real}
     checked_subspace::Bool
     res_scale::T
     keep::Vector{Bool}
-    empty_dist::T
     seed_M::Int
     seed_lambda::Vector{Complex{T}}
     seed_q::Matrix{Complex{T}}
     seed_res::Vector{T}
-    saturated::Bool             # every direction of the last empty subspace kept by the filter
-    filtered_ratio::T           # ‖filtered block‖ / ‖trial block‖ of the last sweep
-    # A nearly dependent block of in-region Ritz vectors (a defective eigenvalue)
-    # is swept through an orthonormal basis Z of its span: the leading `orth_in`
-    # columns of Q0 then hold Z, `Xr` holds the Ritz vectors and `Rin` the
-    # triangular factor with X = Z * Rin on that block. `orth_pending` is the
-    # size of such a block found by the last projection, not yet applied.
+    saturated::Bool             # the last sweep kept every trial vector
+    known::Int                  # Leading columns of Q0 that have a Ritz value
+    search::_FeastSearch{T}     # Is an enclosed eigenvector missing?
+    # Nearly dependent Ritz vectors inside (a defective eigenvalue) are swept through
+    # an orthonormal basis of their span. If `swept_block`, it is in the leading
+    # columns of Q0 and `Xr` holds the Ritz vectors.
+    block::_FeastRitzBlock{T}   # Of the last projection
     Xr::Matrix{Complex{T}}
-    Rin::Matrix{Complex{T}}
-    orth_in::Int
-    orth_pending::Int
+    swept_block::Bool
 
     function FeastGRCIState{T}() where T<:Real
         new{T}(false, Matrix{Complex{T}}(undef, 0, 0), FEAST_PHASE_IDLE,
                Complex{T}[], Complex{T}[], Int[],
                Matrix{Complex{T}}(undef, 0, 0), Matrix{Complex{T}}(undef, 0, 0),
                Matrix{Complex{T}}(undef, 0, 0), 0, 0,
-               Complex{T}[], false, one(T), Bool[], -one(T),
-               0, Complex{T}[], Matrix{Complex{T}}(undef, 0, 0), T[], false, zero(T),
-               Matrix{Complex{T}}(undef, 0, 0), Matrix{Complex{T}}(undef, 0, 0), 0, 0)
+               Complex{T}[], false, one(T), Bool[],
+               0, Complex{T}[], Matrix{Complex{T}}(undef, 0, 0), T[], false, 0,
+               _FeastSearch(Complex{T}[], Complex{T}[], Complex{T}[]),
+               _FeastRitzBlock{T}(), Matrix{Complex{T}}(undef, 0, 0), false)
     end
 end
 
@@ -305,20 +352,32 @@ mutable struct FeastPolyRCIState{T<:Real}
     ritz::Vector{Complex{T}}    # Ritz values of the columns being corrected
     ncols::Int                  # Ritz pairs carried by the sweep / residual request
     inside::Int                 # how many of them lie inside the contour
-    unresolved::Bool            # higher moments contain directions missing from S0
+    unresolved::Bool            # the moments indicate directions missing from the reduced problem
+    room::Bool                  # the first sweep's moments left some of the M0 directions unused
+    crowded::Bool               # exterior pairs as strong as enclosed ones may have displaced some
+    noise::T                    # largest rounding error that a refinement sweep left in S0
     # The first sweep's moments Σ_e w_e μ_e^i P(z_e)⁻¹ X for i = 0:d-1, projected on
     # the probe, and the sums of their terms' sizes: they all cancel only when
     # the contour encloses no eigenvalue.
     moments::Matrix{Complex{T}}
     moment_mass::Vector{T}
+    row_mass::Matrix{T}             # per-row term sizes for the unprojected moments S0 and S1
     projected::Vector{Complex{T}}   # scratch: one contour point's solves projected on the probe
 
     function FeastPolyRCIState{T}() where T<:Real
         empty = Matrix{Complex{T}}(undef, 0, 0)
         new{T}(false, copy(empty), copy(empty), copy(empty), 0, Complex{T}[],
                T[], Complex{T}[], copy(empty), 0, 0, one(T),
-               false, Complex{T}[], 0, 0, false, copy(empty), T[], Complex{T}[])
+               false, Complex{T}[], 0, 0, false, false, false, zero(T), copy(empty), T[],
+               Matrix{T}(undef, 0, 0), Complex{T}[])
     end
+end
+
+struct _FeastEllipse{T<:Real}
+    center::Complex{T}
+    a::T
+    b::T
+    rotation::T
 end
 
 """
@@ -326,19 +385,21 @@ end
 
 Integration contour data passed to custom-contour variants. Nodes and weights
 must have matching lengths and are copied into RCI state before iteration.
-Shape constructors may retain boundary vertices separately from quadrature
-nodes, so membership tests use the intended geometry.
+Shape constructors retain the analytic ellipse or the polygon vertices for
+membership tests, independently of the quadrature nodes.
 """
 struct FeastContour{T<:Real}
     Zne::Vector{Complex{T}}
     Wne::Vector{Complex{T}}
     # Optional boundary vertices, distinct from quadrature nodes on the edges.
     vertices::Union{Nothing,Vector{Complex{T}}}
+    ellipse::Union{Nothing,_FeastEllipse{T}}
     
     function FeastContour{T}(nodes::Vector{Complex{T}}, weights::Vector{Complex{T}},
-                             vertices::Union{Nothing,Vector{Complex{T}}}=nothing) where T<:Real
+                             vertices::Union{Nothing,Vector{Complex{T}}}=nothing,
+                             ellipse::Union{Nothing,_FeastEllipse{T}}=nothing) where T<:Real
         length(nodes) == length(weights) || error("Number of nodes and weights must match")
-        new(nodes, weights, vertices)
+        new(nodes, weights, vertices, ellipse)
     end
 end
 

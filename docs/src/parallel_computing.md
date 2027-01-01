@@ -160,9 +160,11 @@ pids = addprocs([("node1", 2), ("node2", 2)];
 
 ### How It Works
 
-FeastKit loads itself on the selected workers and builds shifted factorizations
-there. Factors are reused while right-hand sides and projected results move
-between processes. Remote workers must have compatible Julia and package
+FeastKit loads itself on the selected workers and sends each worker the pencil
+and its assigned shifts. The default `fpm[10]=1` reuses shifted factorizations.
+With `fpm[10]=0` each worker factors one shift at a time on each sweep.
+Only right-hand sides and projected results move between processes during
+refinement. Remote workers must have compatible Julia and package
 environments. The high-level distributed path takes real symmetric inputs in
 dense or sparse storage. The following command reports the current task
 distribution:
@@ -183,9 +185,14 @@ julia --project -e 'using Pkg; Pkg.add(["MPI", "Krylov"])'
 ```
 
 Load MPI, initialize it on every rank, and pass `comm` explicitly to FEAST.
-`FEASTKIT_ENABLE_MPI=true` optionally enables automatic availability detection;
-it is not required when an initialized communicator is supplied explicitly.
+Set `FEASTKIT_ENABLE_MPI=true` to let `backend=:auto` select initialized MPI
+without an explicit communicator. After `MPI.Finalize()`, automatic selection
+uses the remaining local backends. An explicit MPI solve then raises an
+`ArgumentError`. Start a new Julia process to use MPI again.
+
 Every rank must provide the same matrices, search region, and solver settings.
+The root is a rank in the supplied communicator, including when using a split
+communicator. Null communicators and out-of-range roots raise an `ArgumentError`.
 
 ### Usage
 
@@ -263,16 +270,22 @@ finally
 end
 ```
 
-MPI broadcasts custom contour nodes, weights, and optional boundary vertices
-from the communicator root. General-problem membership uses that geometry.
-Rank-local factorization or direct-solve failures return `Feast_ERROR_LAPACK`
-collectively; iterative projection failures return
-`Feast_ERROR_NO_CONVERGENCE`. Product, projection, eigensolve, and residual
-failures are synchronized so ranks do not diverge across collectives.
+The communicator root sends up to 16 contour nodes and weights together
+with the contour metadata in one broadcast. Larger rules and boundary
+vertices travel in separate typed buffers. All ranks receive the analytic
+ellipse parameters used for membership tests. A custom contour registered
+on the root is sufficient.
 
-The default inner MPI GMRES tolerance is `1e-3`, applied to a solve
-warm-started from the trial vectors as in the serial drivers (see the
-[Performance Guide](performance.md)). Use high-level `solver_opts=(rtol=...,)`
+If a rank fails while validating the pencil, converting matrix storage or
+preparing trial vectors, all ranks receive an `ArgumentError` identifying
+the failing rank. A failure during direct factorization, a mass matrix
+identity check or a direct solve returns `Feast_ERROR_LAPACK` on all ranks.
+Iterative projection failures return `Feast_ERROR_NO_CONVERGENCE`. All ranks
+take the same exit when a projection, eigensolve or residual calculation fails.
+
+The default inner MPI GMRES tolerance is `1e-3` (tighter in the first sweep),
+applied to a solve warm-started from the trial vectors as in the serial drivers
+(see the [Performance Guide](performance.md)). Use high-level `solver_opts=(rtol=...,)`
 or low-level `solver_tol` to override it. Real and
 complex `mpi_feast` calls accept a `FeastParameters` wrapper or its raw `.fpm`.
 
@@ -358,10 +371,17 @@ FeastKit.pfeast_rci_benchmark(A, B, interval, 12; compare_serial=true)
 
 ### Memory Considerations
 
-Threads share input matrices but need per-shift factors and work buffers.
-Distributed and MPI processes hold their own matrix data and assigned factors.
-There is no fixed total-memory multiplier: fill-in, caching, and subspace size
-matter. Reduce subspace width only while retaining room for all target roots.
+Threads share the read-only input matrices. Each active chunk of contour
+points reuses a solution buffer and an accumulator. Distributed workers and
+MPI ranks hold their own matrix data and assigned factors. MPI distributes
+the shifts, so each rank still needs the full input matrices.
+
+For a dense Float64 or ComplexF64 problem, budget about `16 * N^2` bytes
+plus pivots per cached shift on each rank. At `N = 4096`, four local factors
+occupy about 1 GiB, before input matrices and subspace workspaces. With
+`fpm[10]=0`, the MPI solver factors one local shift at a time on each sweep.
+Sparse factor storage depends on fill-in. Leave enough subspace columns for
+all target eigenvalues, including multiplicities.
 
 ## Troubleshooting
 

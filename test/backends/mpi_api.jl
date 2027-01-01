@@ -4,6 +4,62 @@ using Logging
 function test_mpi_api(comm)
     test_mpi_safety(comm)
 @testset "MPI public API" begin
+    @testset "Interval convergence across MPI ranks" begin
+        for storage in (Matrix, sparse)
+            outliers = storage(Diagonal(Float32[-1.25, -1.25, 1.25, 1.25, 10000]))
+            empty = feast(outliers, (-1f0, 1f0); M0=2, backend=:mpi, comm)
+            @test empty.converged && isempty(empty.values)
+            for T in (Float32, ComplexF32)
+                f = feastinit().fpm
+                f[16], f[2] = 2, 4
+                A = storage(Diagonal(T[0.99, 1e6, 1e6]))
+                full = feast(A, (-1f0, 1f0); M0=3, fpm=f, backend=:mpi, comm)
+                @test full.converged && full.values ≈ Float32[0.99]
+
+                uncached = feastinit().fpm
+                uncached[10] = 0
+                edge = storage(Diagonal(T[0.5, 1, 1.001, 5000]))
+                r = feast(edge, (-1f0, 1f0); M0=4, fpm=uncached, backend=:mpi, comm)
+                @test r.converged && r.M == 2 && r.values ≈ Float32[0.5, 1]
+
+                clustered = storage(Diagonal(T[0.999; fill(1.001, 49)]))
+                r = feast(clustered, (-1f0, 1f0); M0=3, maxiter=200, backend=:mpi, comm)
+                @test r.converged && r.M == 1 && only(r.values) ≈ 0.999f0
+            end
+            for T in (Float64, ComplexF64)
+                A = storage(Diagonal(T[1e-9, 2.3, 2.3, 2.3]))
+                B = storage(Diagonal(T[1e-9, 1, 1, 1]))
+                found = feast(A, B, (0.0, 2.0); M0=2, backend=:mpi, comm)
+                @test found.converged && found.values ≈ [1.0]
+
+                fpm = feastinit().fpm
+                fpm[2], fpm[18] = 2, 1
+                two_inside = storage(Diagonal(T[0.0, 0.75, 1.001, 1.0011, 1.0012]))
+                partial = feast(two_inside, (-1.0, 1.0); M0=3, backend=:mpi, comm, fpm)
+                @test partial.info == Int(Feast_ERROR_NO_CONVERGENCE) ||
+                      (partial.converged && partial.M == 2 && partial.values ≈ [0.0, 0.75])
+
+                fpm[18] = 30
+                spare = storage(Diagonal(T[0., 1.001, 4., 4., 4.]))
+                r = feast(spare, (-1., 1.); M0=3, backend=:mpi, comm, fpm)
+                @test r.converged && r.M == 1 && abs(only(r.values)) < 1e-12
+            end
+        end
+    end
+
+    @testset "Exterior amplification across MPI ranks" begin
+        c = feast_circle(0.0, 1.0; n=16)
+        z = c.Zne
+        A = diagm([0, 0.99z[1], 1.01z[3], 1.01z[6]])
+        narrow = feast(A, c; M0=3, backend=:mpi, comm)
+        @test narrow.info == Int(Feast_ERROR_NO_CONVERGENCE) ||
+              (narrow.converged && narrow.M == 2 && sort(narrow.values; by=abs) ≈ [0, 0.99z[1]])
+        full = feast(A, c; M0=4, backend=:mpi, comm)
+        @test full.converged && sort(full.values; by=abs) ≈ [0, 0.99z[1]]
+        outside = feast(diagm(1.001 .* z[1:3]), c; M0=3, backend=:mpi, comm)
+        @test outside.converged && isempty(outside.values)
+    end
+
     @testset "Named high-level MPI options" begin
         options = (; subspace_size=3, tol=1e-10, maxiter=30,
                      quadrature_points=16, backend=:mpi, comm=comm,
@@ -117,6 +173,19 @@ function test_mpi_api(comm)
         @test r.M == 1
         @test r.lambda ≈ [1.0+0im] atol=1e-8
     end
+    @testset "Defective eigenvalue $storage $solver" for storage in (Matrix, sparse), solver in (:direct, :gmres)
+        # Only the root replaces its nearly dependent Ritz vectors by an orthonormal basis.
+        n = 12
+        U = Matrix(qr([cos(i * j) + im * sin(i + 2j) for i in 1:n, j in 1:n]).Q)
+        for k in (2, 3, 4), M0 in (k + 1, 2k + 2)
+            J = diagm(ComplexF64[fill(0.3 + 0.1im, k); [2 + 0.25im * j for j in 1:n-k]])
+            for i in 1:k-1; J[i, i+1] = 1; end
+            r = feast_general(storage(U * J * U'), 0.3 + 0.1im, 0.5; M0, backend=:mpi, comm=comm, solver)
+            @test r.info == 0 && r.M == k
+            @test all(x -> abs(x - (0.3 + 0.1im)) < 0.01, r.lambda)
+            @test r.q ≈ MPI.bcast(r.q, 0, comm)
+        end
+    end
     @testset "Translated custom contour $storage" for storage in (Matrix, sparse)
         center = 1e13
         nodes = center .+ [cispi(2 * (j + 0.5) / 32) for j in 0:31]
@@ -196,12 +265,13 @@ function test_mpi_api(comm)
     @testset "Sparse MPI broadcasts residual on the final empty sweep" begin
         # Fix the trial vector's components in the eigenbasis regardless of
         # the Julia version's random stream. After one sweep its Ritz value is
-        # inside the interval; after two it moves below -1.
+        # inside the interval; after two it moves below -1. The filter keeps
+        # that direction too strongly for two sweeps to prove the interval empty.
         seed = Matrix{Float64}(undef, 2, 1)
         FeastKit._feast_seeded_subspace!(seed)
         x, y = seed
         U = [x -y; y x] * [1 5; -5 1] / sqrt(26)
-        A = sparse(Symmetric(U * Diagonal([-1.3, 1.223]) * U'))
+        A = sparse(Symmetric(U * Diagonal([-1.05, 1.3]) * U'))
         f = feastinit().fpm
         f[2] = 4
         f[4] = 1
@@ -226,6 +296,63 @@ function test_mpi_api(comm)
             r = solve(f)
             @test r.info == 0
             @test sort(r.lambda) ≈ expected atol=1e-10
+        end
+    end
+    @testset "Invalid problems throw on every rank" begin
+        A = Matrix(SymTridiagonal(fill(2.0, 6), fill(-1.0, 5)))
+        B = Matrix{Float64}(I, 6, 6)
+        lopsided = copy(A)
+        lopsided[1, 4] = 0.7
+        for T in (Float64, ComplexF64), storage in (Matrix, sparse)
+            solve(a, b) = mpi_feast(storage(T.(a)), storage(T.(b)), (0.1, 1.9); M0=4, comm=comm)
+            @test_throws ArgumentError solve(lopsided, B)
+            @test_throws ArgumentError solve(A, lopsided)
+            @test_throws ArgumentError solve(A, B[1:5, 1:5])
+            @test_throws ArgumentError solve(A[:, 1:5], B[:, 1:5])
+        end
+    end
+    @testset "Eigenvalues next to an endpoint or a node" begin
+        n = 200
+        path = spdiagm(-1 => fill(-1.0, n-1), 0 => [1.0; fill(2.0, n-2); 1.0], 1 => fill(-1.0, n-1))
+        # One enclosed eigenvalue, just inside the lower endpoint.
+        λ = [-0.999999, 101.0, -2.0, 1.01, 2.0]
+        C = [-1.7 1.0 -0.1 0.0; 0.5 0.2 -0.6 1.0; 0.5 0.0 -0.3 -0.7; -0.3 1.4 -0.2 0.3; 1.3 0.1 0.1 0.8]
+        fpm = feastinit().fpm
+        fpm[16], fpm[2] = 2, 4
+        for T in (Float64, ComplexF64), storage in (Matrix, sparse)
+            r = mpi_feast(storage(T.(path)), (0.0, 2 - 2cospi(7.5 / n)); M0=16, comm=comm)
+            @test r.converged && r.M == 8 && 0 <= first(r.values) < 1e-13
+
+            A = Matrix(Hermitian(FeastTestFixtures.matrix_around_start_block(T.(λ), C)))
+            r = mpi_feast(storage(A), (-1.0, 1.0); M0=4, fpm=copy(fpm), comm=comm)
+            @test r.info == Int(Feast_ERROR_NO_CONVERGENCE) || (r.converged && r.M == 1)
+        end
+
+        node = feast_gcontour(0.0im, 1.0, feastdefault!(feastinit().fpm)).Zne[2]
+        V = I + 0.4 .* [sin(i * j + 1.0) for i in 1:40, j in 1:40] ./ sqrt(40)
+        outside = [(2 + mod(0.618j, 1)) * cispi(2 * mod(0.414j, 1)) for j in 1:36]
+        for δ in (1e-3, 1e-9), storage in (Matrix, sparse)
+            inside = ComplexF64[(1 - δ) * node, 0.3, -0.4im, 0.5 + 0.2im]
+            A = storage(V * Diagonal([inside; outside]) / V)
+            r = mpi_feast_general(A, 0.0im, 1.0; M0=8, comm=comm)
+            @test r.converged && r.M == 4
+            @test all(x -> minimum(abs, r.values .- x) < 1e-9, inside)
+        end
+    end
+    @testset "Only the root prints a solve summary" begin
+        A = Matrix(Diagonal([1.0, 2.0, 3.0, 4.0]))
+        for solve in (f -> mpi_feast(A, (0.5, 2.5); M0=4, fpm=f, comm=comm),
+                      f -> mpi_feast(sparse(complex(A)), (0.5, 2.5); M0=4, fpm=f, comm=comm),
+                      f -> mpi_feast_general(complex(A), 1.5 + 0im, 1.0; M0=4, fpm=f, comm=comm))
+            fpm = feastinit().fpm
+            fpm[1] = 1
+            text = mktemp() do path, io
+                r = redirect_stdout(() -> solve(fpm), io)
+                @test r.converged && r.M == 2
+                flush(io)
+                read(path, String)
+            end
+            @test count("FeastKit solve summary", text) == (MPI.Comm_rank(comm) == 0)
         end
     end
 end

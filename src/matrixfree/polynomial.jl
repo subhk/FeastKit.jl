@@ -153,21 +153,12 @@ function feast_polynomial(coeffs_ops::Vector{<:MatrixFreeOperator{Complex{T}}},
         end
     end
 
-    # Extract original eigenvectors (first N components)
-    if result.M > 0
-        q_original = result.q[1:N, :]
-        return FeastGeneralResult{T}(
-            γ .* result.lambda,
-            q_original,
-            result.M,
-            result.res,
-            result.info,
-            result.epsout,
-            result.loop
-        )
-    else
-        return result
-    end
+    # The original eigenvectors have N rows even for an empty spectrum.
+    polynomial = FeastGeneralResult{T}(γ .* result.lambda, result.q[1:N, :], result.M,
+                                       result.res, result.info, result.epsout, result.loop)
+    fpm_vec === nothing && return polynomial
+    width = something(M0, get(options, :subspace_size, nothing), min(10, d * N))
+    return _feast_report(polynomial, fpm_vec, N, width, center, radius)
 end
 
 """

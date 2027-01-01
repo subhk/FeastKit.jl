@@ -41,3 +41,17 @@ end
     # Should pass for valid inputs
     @test check_feast_srci_input(10, 5, 0.0, 1.0, zeros(Int, 64)) == true
 end
+
+@testset "Options without an implementation" begin
+    # Parameter sets ported from Fortran may ask for features that do not
+    # exist here. They still run, but not silently.
+    for (slot, value, hint) in ((13, 1, "RCI"), (14, 1, "subspace"),
+                                (14, 2, "feast_estimate_count"),
+                                (40, -1, "extreme"), (43, 1, "gmres"))
+        fpm = feastinit().fpm
+        fpm[slot] = value
+        @test_logs (:warn, Regex(hint)) feastdefault!(fpm)
+        @test fpm[slot] == value
+    end
+    @test_logs feastdefault!(feastinit().fpm)
+end

@@ -12,10 +12,10 @@ _distributed_backend_ready() = Distributed.nprocs() > 1
 # once the FeastKitMPIExt extension is loaded and MPI has been initialized.
 # This is checked at call time: package extensions load after this module's
 # __init__, and MPI.Init() may run later still, so a flag computed at load time
-# could never become true. MPI_AVAILABLE[] remains as a manual override.
+# could never become true. MPI_AVAILABLE[] is an alternative to the env flag.
 function mpi_available()
-    MPI_AVAILABLE[] && return true
-    get(ENV, "FEASTKIT_ENABLE_MPI", "false") == "true" || return false
+    # Opting in cannot make rank queries safe outside the MPI lifetime.
+    MPI_AVAILABLE[] || get(ENV, "FEASTKIT_ENABLE_MPI", "false") == "true" || return false
     _mpi_extension_loaded() || return false
     try
         return _mpi_initialized()
@@ -25,9 +25,10 @@ function mpi_available()
     end
 end
 
-# A caller-provided communicator is an explicit MPI opt-in, even if package
-# initialization happened before MPI.Init() set MPI_AVAILABLE[].
-_mpi_backend_ready(comm=nothing) = comm !== nothing || mpi_available()
+# Explicit communicators also support the real dense driver's first-use
+# initialization. A finalized runtime cannot be restarted.
+_mpi_backend_ready(comm=nothing) = comm === nothing ? mpi_available() :
+    _mpi_extension_loaded() && !_mpi_finalized()
 
 # Determine the available backend for a requested execution mode.
 function determine_parallel_backend(parallel::Symbol, comm=nothing)
@@ -137,10 +138,11 @@ function _feast_backend_issue(backend, A, B; general::Bool=false, solver=:direct
     issue = _feast_backend_solver_issue(backend, solver, A; general=general)
     issue === nothing || return issue
     backend === :serial && return nothing
-    dense = A isa Matrix && B isa Matrix
-    sparse = A isa SparseMatrixCSC && B isa SparseMatrixCSC
-    real = eltype(A) <: Real && eltype(B) <: Real
-    complex = eltype(A) <: Complex && eltype(B) <: Complex
+    # Standard problems carry an implicit identity through every backend.
+    dense = A isa Matrix && (B === nothing || B isa Matrix)
+    sparse = A isa SparseMatrixCSC && (B === nothing || B isa SparseMatrixCSC)
+    real = eltype(A) <: Real && (B === nothing || eltype(B) <: Real)
+    complex = eltype(A) <: Complex && (B === nothing || eltype(B) <: Complex)
     if general
         backend === :mpi || return "Threaded/distributed execution for general problems is not yet available"
         return (dense || sparse) && complex ? nothing :

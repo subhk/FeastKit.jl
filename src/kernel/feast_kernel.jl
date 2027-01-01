@@ -19,6 +19,57 @@
     return converged ? Int(Feast_SUCCESS) : Int(Feast_ERROR_NO_CONVERGENCE)
 end
 
+# The default starting block is already the deterministic probe block.
+# With a supplied initial subspace the scale must still use random probes.
+function _feast_scale_probes!(q, initial, fpm)
+    if fpm[5] != 1 && size(q) == size(initial)
+        return copyto!(q, initial)
+    end
+    return eltype(q) <: Real ? _feast_seeded_subspace!(q) : _feast_seeded_subspace_complex!(q)
+end
+
+# Retain the accurate pairs and replace the rest of a caller's subspace
+# with independent probes. With no pairs left this is a fresh cold start.
+function _feast_refill_seed!(state, lambda, q, res, M)
+    M > 0 && _feast_save_seed_pairs!(state, lambda, q, res, M)
+    if eltype(q) <: Real
+        _feast_seeded_subspace!(state.Q0)
+    else
+        _feast_seeded_subspace_complex!(state.Q0)
+    end
+    copyto!(view(state.Q0, :, 1:M), view(q, :, 1:M))
+    state.active = size(state.Q0, 2)
+    if state isa FeastGRCIState
+        state.known = M
+        _feast_start_search!(state.search, view(state.Q0, :, (M + 1):state.active))
+        state.checked_subspace = true
+    else
+        state.sweeps = 0
+        state.checked_subspace = M == 0
+        state.empty_dist = -one(eltype(res))
+    end
+end
+
+# Screening can remove some or all of a seed's apparent eigenvalues before
+# the ordinary residual phase gets a chance to verify the search space.
+function _feast_probe_screened!(state, lambda, q, res, M, fpm, loop, Ze, ijob)
+    (state.checked_subspace || state.seed_M > 0 || state.rank == size(q, 1) ||
+     loop[] >= fpm[4]) && return false
+    _feast_refill_seed!(state, lambda, q, res, M)
+    if state isa FeastGRCIState
+        state.swept_block = _feast_sweep_block!(state.search, state.Q0, state.Xr, state.block,
+                                                M, state.active)
+        fill!(q, zero(eltype(q)))  # accumulator for the next contour sweep
+    else
+        state.M = M
+    end
+    fpm[52] = M
+    loop[] += 1
+    Ze[] = state.Zne[1]
+    ijob[] = Int(Feast_RCI_FACTORIZE)
+    return true
+end
+
 # Real symmetric / Hermitian FEAST reverse-communication kernel.
 #
 # One refinement loop issues, in order:
@@ -88,6 +139,7 @@ end
         state.res_scale = _feast_residual_scale(Emin, Emax)
         state.keep = Vector{Bool}(undef, M0)
         state.empty_dist = -one(T)
+        state.sweeps = 0
         state.seed_M = 0
         state.initialized = true
 
@@ -137,7 +189,7 @@ end
 
         # Measure the spectral scale of the pencil before the first sweep:
         # MULT_A then MULT_B on random probes in q.
-        _feast_seeded_subspace!(q)
+        _feast_scale_probes!(q, state.Q0, fpm)
         state.phase = FEAST_PHASE_SCALE_A
         mode[] = M0
         ijob[] = Int(Feast_RCI_MULT_A)
@@ -202,6 +254,8 @@ end
 
         fpm[50] = 1  # Reset for next refinement loop
         state.e = 1
+        state.sweeps == 0 && (state.probes = _feast_new_probes(state))
+        state.sweeps += 1
 
         # The omitted conjugate half of the contour contributes the conjugate of
         # what was accumulated, so the full projector is the real part.
@@ -210,6 +264,7 @@ end
         @inbounds for j in 1:active, i in 1:N
             Q_proj_real[i, j] = real(Q_proj[i, j]) + offset * state.Q0[i, j]
         end
+        state.max_filter_gain = state.M == 0 ? _feast_max_filter_gain(Q_proj_real, state.Q0, active) : T(Inf)
 
         # The sweep has just filtered the previous loop's Ritz vectors (the
         # leading state.M columns of Q0 are its in-region pairs), so their
@@ -218,11 +273,14 @@ end
             kept = _feast_screen_spurious!(state.keep, Q_proj_real, state.Q0, res,
                                            state.M, feast_tolerance(fpm, T),
                                            lambda, Zne, Wne; half=true, offset=state.offset,
-                                           residual_scale=state.res_scale, interval=(Emin, Emax))
+                                           residual_scale=state.res_scale, interval=(Emin, Emax),
+                                           active, sweeps=state.sweeps, probes=state.probes)
             if kept !== nothing
                 # q, lambda and res still hold the previous loop's pairs.
                 M = _feast_compact_pairs!(lambda, q, res, state.keep, state.M)
-                M, converged = _feast_seed_check_result!(lambda, q, res, M, true, state)
+                _feast_probe_screened!(state, lambda, q, res, M, fpm, loop, Ze, ijob) && return
+                verified = state.checked_subspace || state.rank == N
+                M, converged = _feast_seed_check_result!(lambda, q, res, M, verified, state)
                 feast_sort!(lambda, q, res, M)
                 epsout[] = M > 0 ? maximum(view(res, 1:M)) : zero(T)
                 fpm[52] = M
@@ -238,8 +296,7 @@ end
         # Rank-compress before Rayleigh-Ritz. Without this an M0 larger than the
         # number of eigenvalues in the interval yields a rank-deficient pencil
         # and spurious Ritz pairs.
-        rank = _feast_qr_compress!(state.Qb, state.q_tmp, active;
-                                   rank_tol=sqrt(eps(T)))
+        rank = _feast_projection_basis!(state.Qb, state.q_tmp, active; scratch=state.AQ)
         if rank == 0
             info[] = Int(Feast_ERROR_NO_CONVERGENCE)
             ijob[] = Int(Feast_RCI_DONE)
@@ -263,6 +320,7 @@ end
         if state.phase == FEAST_PHASE_SCALE_A
             # work holds A*R for the probes R in q; keep ||A R|| until B*R.
             state.res_scale = norm(view(work, :, 1:M0))
+            _feast_probe_row_norms!(state.row_norms, view(work, :, 1:M0))
             state.phase = FEAST_PHASE_SCALE_B
             mode[] = M0
             ijob[] = Int(Feast_RCI_MULT_B)
@@ -275,6 +333,7 @@ end
             mul!(Aq_block, transpose(view(state.Qb, :, 1:rank)),
                  view(work, :, 1:rank))
             _feast_symmetric_part!(Aq_block)
+            copyto!(view(state.AQ, :, 1:rank), view(work, :, 1:rank))
 
             copyto!(view(q, :, 1:rank), view(state.Qb, :, 1:rank))
             state.phase = FEAST_PHASE_PROJECT_B
@@ -329,6 +388,7 @@ end
                 lambda_red = F.values
                 v_red = F.vectors
             catch err
+                _feast_is_interrupt(err) && rethrow()
                 if err isa PosDefException || err isa LinearAlgebra.LAPACKException ||
                    err isa SingularException
                     @debug "Symmetric-definite reduced pencil failed; using the general solver" exception=err
@@ -337,6 +397,7 @@ end
                         lambda_red = real.(F.values)
                         v_red = real.(F.vectors)
                     catch err2
+                        _feast_is_interrupt(err2) && rethrow()
                         @debug "Reduced eigenproblem failed" exception=err2
                         info[] = Int(Feast_ERROR_LAPACK)
                         ijob[] = Int(Feast_RCI_DONE)
@@ -354,27 +415,28 @@ end
                 end
             end
 
-            # Ritz vectors on the orthonormal basis, normalized so the residual
-            # below is a genuine relative quantity.
+            # Keep x = Qb*v until the endpoint quotient has been evaluated.
             mul!(view(q, :, 1:rank), view(state.Qb, :, 1:rank), v_red)
             copyto!(view(lambda, 1:rank), view(lambda_red, 1:rank))
+
+            M = _feast_reorder_by_interval!(lambda, q, state.perm,
+                                            state.lambda_tmp, state.q_tmp,
+                                            Emin, Emax, rank; scale=state.res_scale,
+                                            pencil=(state.AQ, Sq_block, v_red, state.row_norms))
             for j in 1:rank
                 nrm = norm(view(q, :, j))
                 nrm > 0 && (view(q, :, j) ./= nrm)
             end
-
-            M = _feast_reorder_by_interval!(lambda, q, state.perm,
-                                            state.lambda_tmp, state.q_tmp,
-                                            Emin, Emax, rank)
             fpm[52] = M
             state.M = M
 
             if M == 0
-                if !state.checked_subspace && loop[] < fpm[4]
+                if !state.checked_subspace && state.seed_M == 0 && loop[] < fpm[4]
                     # A user seed can miss the region's eigenvectors entirely.
                     # Probe once with independent vectors before concluding
                     # that the region is empty.
                     _feast_seeded_subspace!(state.Q0)
+                    state.sweeps = 0
                     state.active = M0
                     state.checked_subspace = true
                     loop[] += 1
@@ -392,13 +454,16 @@ end
                 # out-of-interval eigenvectors; until then, keep filtering.
                 empty, state.empty_dist = _feast_region_looks_empty(
                     view(lambda, 1:rank), (Emin + Emax) / 2, (Emax - Emin) / 2,
-                    state.Zne, state.Wne, true, state.empty_dist; offset=state.offset)
+                    state.Zne, state.Wne, true, state.empty_dist; offset=state.offset,
+                    filtered_ratio=state.max_filter_gain, complete_subspace=rank == N,
+                    trial=state.Q0, filtered=state.Q_proj, scale=state.res_scale,
+                    sweeps=state.sweeps, probes=state.probes, room=rank < M0)
                 if !empty && loop[] < fpm[4]
                     loop[] += 1
                     fill!(Aq, zero(T))
                     fill!(Sq, zero(T))
                     state.active = rank
-                    copyto!(view(state.Q0, :, 1:rank), view(state.Qb, :, 1:rank))
+                    copyto!(view(state.Q0, :, 1:rank), view(q, :, 1:rank))
                     state.phase = FEAST_PHASE_IDLE
                     state.e = 1
                     fpm[50] = 1
@@ -440,6 +505,9 @@ end
             residual = state.residual
             AQ = state.AQ
             for j in 1:M
+                lambda[j] = _feast_interval_quotient(lambda[j], view(q, :, j), view(AQ, :, j),
+                                                      view(work, :, j), (Emin, Emax),
+                                                      state.res_scale)
                 @inbounds for i in 1:N
                     residual[i] = AQ[i, j] - lambda[j] * work[i, j]
                 end
@@ -449,18 +517,13 @@ end
             epsout[] = maximum(res[1:M])
             state.phase = FEAST_PHASE_IDLE
 
-            eps_tolerance, _ = _feast_contour_residual_limits(feast_tolerance(fpm, T),
-                                                             state.res_scale, (Emin, Emax))
             maxloop = fpm[4]
-            converged = epsout[] <= eps_tolerance
-            # A user seed may be nearly/exactly orthogonal to an enclosed
-            # eigendirection. Small residuals certify only the pairs found,
-            # not completeness. Before accepting that seed, retain the found
-            # vectors and refill the unused search space with independent
-            # probes. Lowering the QR cutoff alone cannot recover zero overlap.
-            check_subspace = converged && !state.checked_subspace && M < M0 &&
-                             state.rank < N
-            check_subspace && (converged = false)
+            converged = _feast_interval_converged(res, lambda, M, state.rank, N, feast_tolerance(fpm, T),
+                                                  state.res_scale, (Emin, Emax), state.Zne, state.Wne, true,
+                                                  state.Q0, state.Q_proj; offset=state.offset,
+                                                  vectors=q, rows=state.row_norms,
+                                                  M0, sweeps=state.sweeps, probes=state.probes)
+            converged, check_subspace = _feast_seed_check!(state, converged, M, M0, N)
 
             if converged || loop[] >= maxloop
                 M, converged = _feast_seed_check_result!(lambda, q, res, M, converged, state)
@@ -482,11 +545,7 @@ end
             fill!(Sq, zero(T))
 
             if check_subspace
-                _feast_save_seed_pairs!(state, lambda, q, res, M)
-                _feast_seeded_subspace!(state.Q0)
-                copyto!(view(state.Q0, :, 1:M), view(q, :, 1:M))
-                state.active = M0
-                state.checked_subspace = true
+                _feast_refill_seed!(state, lambda, q, res, M)
             else
                 # Restart from the Ritz vectors spanning the compressed subspace.
                 state.active = state.rank
@@ -673,6 +732,7 @@ end
         state.res_scale = _feast_residual_scale(Emin, Emax)
         state.keep = Vector{Bool}(undef, M0)
         state.empty_dist = -one(T)
+        state.sweeps = 0
         state.seed_M = 0
         state.initialized = true
 
@@ -721,7 +781,7 @@ end
 
         # Measure the spectral scale of the pencil before the first sweep:
         # MULT_A then MULT_B on random probes in q.
-        _feast_seeded_subspace_complex!(q)
+        _feast_scale_probes!(q, state.Q0, fpm)
         state.phase = FEAST_PHASE_SCALE_A
         mode[] = M0
         ijob[] = Int(Feast_RCI_MULT_A)
@@ -775,6 +835,8 @@ end
 
         fpm[50] = 1
         state.e = 1
+        state.sweeps == 0 && (state.probes = _feast_new_probes(state))
+        state.sweeps += 1
         state.offset == zero(T) ||
             (view(Q_proj, :, 1:active) .+= state.offset .* view(state.Q0, :, 1:active))
 
@@ -784,10 +846,12 @@ end
             kept = _feast_screen_spurious!(state.keep, Q_proj, state.Q0, res,
                                            state.M, state.eps, lambda, Zne, Wne;
                                            offset=state.offset, residual_scale=state.res_scale,
-                                           interval=(Emin, Emax))
+                                           interval=(Emin, Emax), active, sweeps=state.sweeps, probes=state.probes)
             if kept !== nothing
                 M = _feast_compact_pairs!(lambda, q, res, state.keep, state.M)
-                M, converged = _feast_seed_check_result!(lambda, q, res, M, true, state)
+                _feast_probe_screened!(state, lambda, q, res, M, fpm, loop, Ze, ijob) && return
+                verified = state.checked_subspace || state.rank == N
+                M, converged = _feast_seed_check_result!(lambda, q, res, M, verified, state)
                 feast_sort!(lambda, q, res, M)
                 epsout[] = M > 0 ? maximum(view(res, 1:M)) : zero(T)
                 fpm[52] = M
@@ -802,8 +866,7 @@ end
 
         # Hermitian eigenvectors are genuinely complex, so unlike the real
         # kernel the filtered subspace stays complex here.
-        rank = _feast_qr_compress!(state.Qb, state.Q_proj, active;
-                                   rank_tol=sqrt(eps(T)))
+        rank = _feast_projection_basis!(state.Qb, state.Q_proj, active; scratch=state.AQ)
         if rank == 0
             info[] = Int(Feast_ERROR_NO_CONVERGENCE)
             ijob[] = Int(Feast_RCI_DONE)
@@ -826,6 +889,7 @@ end
         if state.phase == FEAST_PHASE_SCALE_A
             # workc holds A*R for the probes R in q; keep ||A R|| until B*R.
             state.res_scale = norm(view(workc, :, 1:M0))
+            _feast_probe_row_norms!(state.row_norms, view(workc, :, 1:M0))
             state.phase = FEAST_PHASE_SCALE_B
             mode[] = M0
             ijob[] = Int(Feast_RCI_MULT_B)
@@ -837,6 +901,7 @@ end
             mul!(zAq_block, adjoint(view(state.Qb, :, 1:rank)),
                  view(workc, :, 1:rank))
             _feast_hermitian_part!(zAq_block)
+            copyto!(view(state.AQ, :, 1:rank), view(workc, :, 1:rank))
 
             copyto!(view(q, :, 1:rank), view(state.Qb, :, 1:rank))
             state.phase = FEAST_PHASE_PROJECT_B
@@ -885,6 +950,7 @@ end
                 lambda_red = F.values
                 v_red = F.vectors
             catch err
+                _feast_is_interrupt(err) && rethrow()
                 if err isa PosDefException || err isa LinearAlgebra.LAPACKException ||
                    err isa SingularException
                     @debug "Hermitian-definite reduced pencil failed; using the general solver" exception=err
@@ -893,6 +959,7 @@ end
                         lambda_red = real.(F.values)
                         v_red = F.vectors
                     catch err2
+                        _feast_is_interrupt(err2) && rethrow()
                         @debug "Reduced eigenproblem failed" exception=err2
                         info[] = Int(Feast_ERROR_LAPACK)
                         ijob[] = Int(Feast_RCI_DONE)
@@ -912,22 +979,24 @@ end
 
             mul!(view(q, :, 1:rank), view(state.Qb, :, 1:rank), v_red)
             copyto!(view(lambda, 1:rank), view(lambda_red, 1:rank))
+
+            M = _feast_reorder_by_interval!(lambda, q, state.perm,
+                                            state.lambda_tmp, state.q_tmp,
+                                            Emin, Emax, rank; scale=state.res_scale,
+                                            pencil=(state.AQ, zSq_block, v_red, state.row_norms))
             for j in 1:rank
                 nrm = norm(view(q, :, j))
                 nrm > 0 && (view(q, :, j) ./= nrm)
             end
-
-            M = _feast_reorder_by_interval!(lambda, q, state.perm,
-                                            state.lambda_tmp, state.q_tmp,
-                                            Emin, Emax, rank)
             fpm[52] = M
             state.M = M
 
             if M == 0
-                if !state.checked_subspace && loop[] < state.maxloop
+                if !state.checked_subspace && state.seed_M == 0 && loop[] < state.maxloop
                     # Verify a user seed with independent probes before
                     # concluding that the interval is empty.
                     _feast_seeded_subspace_complex!(state.Q0)
+                    state.sweeps = 0
                     state.active = M0
                     state.checked_subspace = true
                     loop[] += 1
@@ -944,13 +1013,17 @@ end
                 # that only once the subspace has settled outside it.
                 empty, state.empty_dist = _feast_region_looks_empty(
                     view(lambda, 1:rank), (Emin + Emax) / 2, (Emax - Emin) / 2,
-                    state.Zne, state.Wne, false, state.empty_dist; offset=state.offset)
+                    state.Zne, state.Wne, false, state.empty_dist; offset=state.offset,
+                    filtered_ratio=_feast_max_filter_gain(state.Q_proj, state.Q0, state.active),
+                    complete_subspace=rank == N, trial=state.Q0, filtered=state.Q_proj,
+                    scale=state.res_scale, sweeps=state.sweeps, probes=state.probes,
+                    room=rank < M0)
                 if !empty && loop[] < state.maxloop
                     loop[] += 1
                     fill!(zAq, zero(Complex{T}))
                     fill!(zSq, zero(Complex{T}))
                     state.active = rank
-                    copyto!(view(state.Q0, :, 1:rank), view(state.Qb, :, 1:rank))
+                    copyto!(view(state.Q0, :, 1:rank), view(q, :, 1:rank))
                     state.phase = FEAST_PHASE_IDLE
                     state.e = 1
                     fpm[50] = 1
@@ -990,6 +1063,9 @@ end
             residual = state.residual
             AQ = state.AQ
             for j in 1:M
+                lambda[j] = _feast_interval_quotient(lambda[j], view(q, :, j), view(AQ, :, j),
+                                                      view(workc, :, j), (Emin, Emax),
+                                                      state.res_scale)
                 @inbounds for i in 1:N
                     residual[i] = AQ[i, j] - lambda[j] * workc[i, j]
                 end
@@ -999,13 +1075,12 @@ end
             epsout[] = maximum(res[1:M])
             state.phase = FEAST_PHASE_IDLE
 
-            convergence_tol, _ = _feast_contour_residual_limits(state.eps, state.res_scale, (Emin, Emax))
-            converged = epsout[] <= convergence_tol
-            # As in the real kernel, verify user seeds with independent probes
-            # before accepting only the already-converged eigendirections.
-            check_subspace = converged && !state.checked_subspace && M < M0 &&
-                             state.rank < N
-            check_subspace && (converged = false)
+            converged = _feast_interval_converged(res, lambda, M, state.rank, N, state.eps,
+                                                  state.res_scale, (Emin, Emax), state.Zne, state.Wne, false,
+                                                  state.Q0, state.Q_proj; offset=state.offset,
+                                                  vectors=q, rows=state.row_norms,
+                                                  M0, sweeps=state.sweeps, probes=state.probes)
+            converged, check_subspace = _feast_seed_check!(state, converged, M, M0, N)
 
             if converged || loop[] >= state.maxloop
                 M, converged = _feast_seed_check_result!(lambda, q, res, M, converged, state)
@@ -1025,11 +1100,7 @@ end
             fill!(zSq, zero(Complex{T}))
 
             if check_subspace
-                _feast_save_seed_pairs!(state, lambda, q, res, M)
-                _feast_seeded_subspace_complex!(state.Q0)
-                copyto!(view(state.Q0, :, 1:M), view(q, :, 1:M))
-                state.active = M0
-                state.checked_subspace = true
+                _feast_refill_seed!(state, lambda, q, res, M)
             else
                 state.active = state.rank
                 copyto!(view(state.Q0, :, 1:state.rank), view(q, :, 1:state.rank))
@@ -1052,91 +1123,37 @@ end
           "$(Int(Feast_RCI_MULT_B)) (mult_b), or $(Int(Feast_RCI_DONE)) (done)")
 end
 
-# Nearly dependent in-region Ritz vectors (a defective eigenvalue; see
-# `_feast_ritz_dependence_tol`). After a projection: if the in-region Ritz
-# vectors (the leading M of the `rank` columns, in the order of `state.perm`)
-# are nearly dependent, write an orthonormal basis of their span into the
-# leading M columns of state.Qb (the compressed basis they were built from,
-# unused until the next compression) and the triangular factor into state.Rin.
-# The basis is formed from the reduced eigenvectors, so it stays inside the
-# projected subspace however close to dependent the Ritz vectors are. Returns
-# M, or 0 if the block is well conditioned.
-function _feast_dependent_ritz_block!(state::FeastGRCIState{T},
-                                      v_red::AbstractMatrix, M::Int,
-                                      rank::Int) where T<:Real
-    M >= 2 || return 0
-    perm = state.perm
-    M0 = size(state.Q0, 2)
-    size(state.Rin, 1) < M0 && (state.Rin = Matrix{Complex{T}}(undef, M0, M0))
-    # Gram matrix of the normalized reduced eigenvectors (those of the Ritz
-    # vectors too, the compressed basis being orthonormal), in Rin.
-    G = view(state.Rin, 1:M, 1:M)
-    @inbounds for j in 1:M
-        vj = view(v_red, :, perm[j])
-        for i in 1:j
-            G[i, j] = dot(view(v_red, :, perm[i]), vj)
-        end
-    end
-    @inbounds for j in 1:M
-        real(G[j, j]) > zero(T) || return 0
-    end
-    @inbounds for j in 1:M, i in 1:(j - 1)
-        G[i, j] /= sqrt(real(G[i, i]) * real(G[j, j]))
-    end
-    @inbounds for j in 1:M
-        G[j, j] = one(Complex{T})
-    end
-    _feast_gram_dependent!(G) || return 0
-    Vn = Matrix{Complex{T}}(undef, rank, M)
-    @inbounds for j in 1:M
-        v = view(v_red, :, perm[j])
-        nv = norm(v)
-        for i in 1:rank
-            Vn[i, j] = v[i] / nv
-        end
-    end
-    F = qr(Vn)
-    Rin = view(state.Rin, 1:M, 1:M)
-    fill!(Rin, zero(Complex{T}))
-    @inbounds for j in 1:M, i in 1:j
-        Rin[i, j] = F.R[i, j]
-    end
-    Qv = Matrix{Complex{T}}(I, rank, M)
-    lmul!(F.Q, Qv)
-    Z = view(state.workc_tmp, :, 1:M)
-    mul!(Z, view(state.Qb, :, 1:rank), Qv)
-    copyto!(view(state.Qb, :, 1:M), Z)
-    return M
-end
-
-# Before a sweep: install the block found by `_feast_dependent_ritz_block!`.
-# Q0 already holds the Ritz vectors (in-region first); keep them in Xr and put
-# the orthonormal basis of the leading M in their place.
-function _feast_apply_ritz_block!(state::FeastGRCIState{T}, M::Int) where T<:Real
-    k = state.orth_pending
-    state.orth_pending = 0
-    state.orth_in = 0
-    (k > 0 && k == M) || return nothing
+# If the Ritz vectors inside, which are in the first M columns of `q`, are nearly dependent
+# (a defective eigenvalue; see `_feast_ritz_dependence_tol`), request the products with A and
+# B for an orthonormal basis of their span, and keep them in Xr. `state.Qb` holds the
+# compressed basis from which they were built.
+function _feast_request_ritz_block!(state::FeastGRCIState{T}, q, A, B, λ, V, inside) where T<:Real
+    state.block = _FeastRitzBlock{T}()
+    basis = _feast_dependent_ritz_basis(A, B, λ, V, inside)
+    basis === nothing && return
+    W, S = basis
+    M = size(W, 2)
     size(state.Xr, 2) < size(state.Q0, 2) && (state.Xr = similar(state.Q0))
-    active = state.active
-    copyto!(view(state.Xr, :, 1:active), view(state.Q0, :, 1:active))
-    copyto!(view(state.Q0, :, 1:k), view(state.Qb, :, 1:k))
-    state.orth_in = k
-    return nothing
+    state.block = _FeastRitzBlock{T}(view(state.Qb, :, axes(W, 1)) * W, S)
+    copyto!(view(state.Xr, :, 1:M), view(q, :, 1:M))
+    copyto!(view(q, :, 1:M), state.block.Z)
+    return
 end
 
-# After a sweep: the filtered images of the previous loop's Ritz vectors and
-# the vectors themselves. q holds the filtered image of Q0; with a block of
-# `orth_in` orthonormalized columns, Y = q * R on that block.
-function _feast_ritz_images!(state::FeastGRCIState{T},
-                             q::Matrix{Complex{T}}) where T<:Real
-    active = state.active
-    k = state.orth_in
-    k == 0 && return view(q, :, 1:active), view(state.Q0, :, 1:active)
-    Yr = view(state.workc_tmp, :, 1:active)
-    copyto!(view(Yr, :, (k + 1):active), view(q, :, (k + 1):active))
-    mul!(view(Yr, :, 1:k), view(q, :, 1:k), view(state.Rin, 1:k, 1:k))
-    return Yr, view(state.Xr, :, 1:active)
+# With these products in AQ and BQ, judge the block, and replace them by the products with the
+# Ritz vectors, which return to `q`.
+function _feast_receive_ritz_block!(state::FeastGRCIState, q, AQ, BQ)
+    (; Z, S) = state.block
+    M = size(Z, 2)
+    M == 0 && return
+    X = view(state.Xr, :, 1:M)
+    AZ, BZ = AQ[:, 1:M], BQ[:, 1:M]
+    mix = Z' * X
+    mul!(view(AQ, :, 1:M), AZ, mix)
+    mul!(view(BQ, :, 1:M), BZ, mix)
+    copyto!(view(q, :, 1:M), X)
+    state.block = _feast_judge_block(state.search, Z, S, AZ, BZ)
+    return
 end
 
 @views function feast_grci!(ijob::Ref{Int}, N::Int, Ze::Ref{Complex{T}},
@@ -1238,22 +1255,27 @@ end
         state.workc_tmp = Matrix{Complex{T}}(undef, N, M0)
         state.Qb = Matrix{Complex{T}}(undef, N, M0)
         state.AQ = Matrix{Complex{T}}(undef, N, M0)
-        state.rank = M0
+        state.rank = 0  # no projection has established a rank yet
         state.active = M0
         state.residual = Vector{Complex{T}}(undef, N)
         state.phase = FEAST_PHASE_IDLE
         state.res_scale = _feast_residual_scale(state.Zne)
         state.keep = Vector{Bool}(undef, M0)
-        state.empty_dist = -one(T)
         state.seed_M = 0
         state.saturated = false
-        state.orth_in = 0
-        state.orth_pending = 0
+        state.known = 0
+        state.search = _FeastSearch(state.Zne, state.Wne, _feast_region_boundary(T, Emid, r, fpm))
+        # A caller's vectors are followed like random ones. Once the pairs found
+        # account for all of them, random probes take over.
+        fpm[5] == 1 ? _feast_start_search!(state.search, state.Q0; count=M0) :
+                      _feast_start_search!(state.search, state.Q0)
+        state.block = _FeastRitzBlock{T}()
+        state.swept_block = false
         state.initialized = true
 
         # Measure the spectral scale of the pencil before the first sweep:
         # MULT_A then MULT_B on random probes in q.
-        _feast_seeded_subspace_complex!(q)
+        _feast_scale_probes!(q, state.Q0, fpm)
         state.phase = FEAST_PHASE_SCALE_A
         mode[] = M0
         ijob[] = Int(Feast_RCI_MULT_A)
@@ -1311,51 +1333,39 @@ end
             # All integration points processed
             fpm[50] = 1  # Reset for next refinement loop
 
-            # q now holds the filtered image of Q0. Yr and Xr are the filtered
-            # images of the previous loop's Ritz vectors and the vectors
-            # themselves, whose leading fpm[52] are the in-region pairs; they
-            # are q and Q0 unless a nearly dependent block was swept through an
-            # orthonormal basis (see `_feast_dependent_ritz_block!`).
-            Yr, Xr = _feast_ritz_images!(state, q)
-            let xnorm = norm(Xr)
-                state.filtered_ratio = xnorm > zero(T) ? norm(Yr) / xnorm : zero(T)
-            end
-            if state.empty_dist >= zero(T)
-                # The previous loop found no Ritz value inside. If the filter
-                # keeps every direction of that subspace, the contour holds at
-                # least as many eigenvalues as the subspace has columns, and the
-                # Ritz values are outside only because the oblique projection
-                # of a subspace that small is not invariant: report M0 as too
-                # small if the loop budget runs out.
-                active = state.active
-                center, _ = _feast_contour_extent(Zne)
-                ρc = _feast_filter_response(center, Zne, Wne, false)
-                state.saturated = _feast_filter_rank(view(q, :, 1:active),
-                                                     view(state.Q0, :, 1:active);
-                                                     scale=ρc) >= active
-            end
-            if loop[] >= _FEAST_SPURIOUS_MIN_LOOPS
-                Mprev = fpm[52]
-                kept = _feast_screen_spurious!(state.keep, Yr, Xr, res, Mprev,
-                                               feast_tolerance(fpm, T), lambda, Zne, Wne;
-                                               filter_rank=true,
-                                               residual_scale=state.res_scale,
-                                               boundary=_feast_region_boundary(T, Emid, r, fpm))
-                if kept !== nothing
-                    # q was the accumulator; the Ritz vectors live in Xr.
-                    copyto!(view(q, :, 1:Mprev), view(Xr, :, 1:Mprev))
-                    M = _feast_compact_pairs!(lambda, q, res, state.keep, Mprev)
-                    M, converged = _feast_seed_check_result!(lambda, q, res, M, true, state)
-                    feast_sort_general!(lambda, q, res, M)
-                    epsout[] = M > 0 ? maximum(view(res, 1:M)) : zero(T)
-                    fpm[52] = M
-                    mode[] = M
-                    info[] = _feast_exit_info(converged, M, M0, N)
-                    ijob[] = Int(Feast_RCI_DONE)
-                    fpm[53] = 0
-                    state.initialized = false
-                    return
-                end
+            # q now holds the filtered image of Q0: the previous loop's Ritz
+            # vectors, of which the leading fpm[52] are the in-region pairs, unless
+            # these were swept as a block.
+            Y, X = view(q, :, 1:active), view(state.Q0, :, 1:active)
+            Mprev = fpm[52]
+            state.saturated = all(j -> norm(view(Y, :, j)) >= state.search.floor * norm(view(X, :, j)),
+                                  1:active)
+            # The search can end with the pairs that had converged before this
+            # sweep. Any other pair is spurious then: a mixture of eigenvectors
+            # from outside, which no further sweep separates if the filter damps
+            # them equally.
+            _feast_mark_converged!(state.keep, res, lambda, Mprev, feast_tolerance(fpm, T),
+                                   state.res_scale, state.search, N)
+            complete = _feast_follow_probes!(state.search, Y, X, view(lambda, 1:state.known),
+                                              view(res, 1:Mprev), state.keep, state.res_scale)
+            # A full-width seed can have almost parallel columns. Only the
+            # full-space projection below certifies its first sweep.
+            if complete && (active < N || state.rank == N)
+                # q was the accumulator. Bring the Ritz vectors back.
+                copyto!(view(q, :, 1:Mprev), view(state.swept_block ? state.Xr : state.Q0, :, 1:Mprev))
+                M = _feast_compact_pairs!(lambda, q, res, state.keep, Mprev)
+                _feast_probe_screened!(state, lambda, q, res, M, fpm, loop, Ze, ijob) && return
+                verified = state.checked_subspace || state.rank == N
+                M, converged = _feast_seed_check_result!(lambda, q, res, M, verified, state)
+                feast_sort_general!(lambda, q, res, M)
+                epsout[] = M > 0 ? maximum(view(res, 1:M)) : zero(T)
+                fpm[52] = M
+                mode[] = M
+                info[] = _feast_exit_info(converged, M, M0, N)
+                ijob[] = Int(Feast_RCI_DONE)
+                fpm[53] = 0
+                state.initialized = false
+                return
             end
 
             # Rank-compress the filtered subspace. Without this an M0 larger
@@ -1363,8 +1373,9 @@ end
             # reduced pencil rank deficient, which produces spurious Ritz pairs
             # and stalls refinement -- the symmetric and Hermitian kernels have
             # always compressed here.
-            rank = _feast_qr_compress!(state.Qb, q, state.active; rank_tol=sqrt(eps(T)))
-            state.orth_in = 0
+            rank = _feast_projection_basis!(state.Qb, q, state.active;
+                                             response=state.search.floor, scratch=state.AQ)
+            state.swept_block = false
             if rank == 0
                 info[] = Int(Feast_ERROR_NO_CONVERGENCE)
                 ijob[] = Int(Feast_RCI_DONE)
@@ -1405,10 +1416,6 @@ end
         mul!(view(Sq, 1:rank, 1:rank),
              adjoint(view(q, :, 1:rank)),
              view(workc, :, 1:rank))
-        # Keep B*Q until the reduced solve: if it puts no Ritz value inside the
-        # contour, the empty test needs the residual of the nearest pair. AQ is
-        # not used again before the residual phase.
-        copyto!(view(state.AQ, :, 1:rank), view(workc, :, 1:rank))
 
         # Now ask user to compute work = A*Q
         fill!(workc, zero(Complex{T}))
@@ -1460,48 +1467,27 @@ end
                 fpm[52] = M
 
                 if M == 0
-                    if !state.checked_subspace && loop[] < fpm[4]
-                        # Verify a user seed with independent probes before
-                        # concluding that the contour encloses nothing.
-                        _feast_seeded_subspace_complex!(state.Q0)
-                        state.active = M0
-                        state.checked_subspace = true
-                        loop[] += 1
-                        fill!(Aq, zero(Complex{T}))
-                        fill!(Sq, zero(Complex{T}))
-                        fill!(q, zero(Complex{T}))
-                        copyto!(view(workc, :, 1:M0), state.Q0)
-                        state.phase = FEAST_PHASE_IDLE
-                        fpm[50] = 1
-                        Ze[] = state.Zne[1]
-                        ijob[] = Int(Feast_RCI_FACTORIZE)
-                        return
-                    end
-                    # No Ritz value inside the contour: as in the symmetric
-                    # kernels, accept that only once the subspace has settled
-                    # outside it.
-                    center, radius = _feast_contour_extent(state.Zne)
-                    AQb = view(workc, :, 1:rank)
-                    BQb = view(state.AQ, :, 1:rank)
-                    function nearest_residual(i)
-                        Bx = BQb * view(v_red, :, i)
-                        rx = AQb * view(v_red, :, i) .- lambda_red[i] .* Bx
-                        return _feast_scaled_residual(rx, Bx, lambda_red[i], state.res_scale)
-                    end
-                    empty, state.empty_dist = _feast_region_looks_empty(
-                        lambda_red, center, radius, state.Zne, state.Wne, false,
-                        state.empty_dist; real_spectrum=false,
-                        nearest_residual=nearest_residual, tol=feast_tolerance(fpm, T),
-                        filtered_ratio=loop[] >= 1 ? state.filtered_ratio : nothing,
-                        boundary=_feast_region_boundary(T, Emid, r, fpm))
+                    # No Ritz value inside the contour. It encloses nothing only if
+                    # the search says so; until then, filter again.
+                    probe = !state.checked_subspace && rank < N
+                    empty = rank == N || (!probe && _feast_probes_explained(
+                        state.search, view(q, :, 1:0), lambda, res, state.res_scale))
                     if !empty && loop[] < fpm[4]
                         loop[] += 1
-                        state.active = rank
-                        copyto!(view(state.Q0, :, 1:rank), view(state.Qb, :, 1:rank))
+                        if probe
+                            # Verify a user seed with independent probes first.
+                            _feast_refill_seed!(state, lambda, q, res, 0)
+                        else
+                            copyto!(view(lambda, 1:rank), lambda_red)
+                            mul!(view(q, :, 1:rank), view(state.Qb, :, 1:rank), v_red)
+                            foreach(normalize!, eachcol(view(q, :, 1:rank)))
+                            _, state.known, state.active = _feast_next_trial!(
+                                state.search, state.Q0, q, lambda, res, 0, rank)
+                        end
                         fill!(Aq, zero(Complex{T}))
                         fill!(Sq, zero(Complex{T}))
                         fill!(q, zero(Complex{T}))
-                        copyto!(view(workc, :, 1:rank), view(state.Q0, :, 1:rank))
+                        copyto!(view(workc, :, 1:state.active), view(state.Q0, :, 1:state.active))
                         state.phase = FEAST_PHASE_IDLE
                         fpm[50] = 1
                         Ze[] = state.Zne[1]
@@ -1518,9 +1504,11 @@ end
                         info[] = _feast_exit_info(false, M, M0, N)
                     else
                         epsout[] = zero(T)
-                        verified = state.checked_subspace || rank == N
-                        info[] = empty && verified ? Int(Feast_SUCCESS) :
-                                 state.saturated ? Int(Feast_ERROR_M0) :
+                        # A filter that keeps every direction of the subspace says that
+                        # the contour encloses more eigenvalues than it has columns. The
+                        # Ritz values are outside only because so few are not invariant.
+                        info[] = empty ? Int(Feast_SUCCESS) :
+                                 state.saturated && M0 < N ? Int(Feast_ERROR_M0) :
                                  Int(Feast_ERROR_NO_CONVERGENCE)
                     end
                     ijob[] = Int(Feast_RCI_DONE)
@@ -1529,7 +1517,6 @@ end
                     state.initialized = false
                     return
                 end
-                state.empty_dist = -one(T)
 
                 # Project the rank compressed basis onto the Ritz vectors:
                 # workc = q * v_red via BLAS (replaces an O(N·rank²) scalar loop).
@@ -1560,7 +1547,9 @@ end
 
                 # Copy the Ritz vectors back to q for the next iteration
                 copyto!(view(q, :, 1:rank), view(workc, :, 1:rank))
-                state.orth_pending = _feast_dependent_ritz_block!(state, v_red, M, rank)
+                _feast_request_ritz_block!(state, q, Aq[1:rank, 1:rank], Sq[1:rank, 1:rank],
+                                           lambda_red, v_red,
+                                           λ -> _feast_inside_general_region(λ, Emid, r, fpm))
 
                 # Now compute residuals: need A*q_new, then B*q_new
                 fill!(workc, zero(Complex{T}))
@@ -1570,6 +1559,7 @@ end
                 return
 
             catch err
+                _feast_is_interrupt(err) && rethrow()
                 @debug "Reduced eigenproblem failed in feast_grci!" exception=err
                 info[] = Int(Feast_ERROR_LAPACK)
                 ijob[] = Int(Feast_RCI_DONE)
@@ -1596,6 +1586,7 @@ end
         # state.AQ holds A*q and workc holds B*q for the same Ritz vectors.
         M = fpm[52]
         state.phase = FEAST_PHASE_IDLE
+        _feast_receive_ritz_block!(state, q, state.AQ, workc)
 
         residual = state.residual
         AQ = state.AQ
@@ -1613,13 +1604,14 @@ end
         end
         epsout[] = max_res
 
-        eps_tolerance, _ = _feast_contour_residual_limits(
-            feast_tolerance(fpm, T), state.res_scale, state.Zne)
         maxloop = fpm[4]
-        converged = epsout[] <= eps_tolerance
-        check_subspace = converged && !state.checked_subspace && M < M0 &&
-                         state.rank < N
-        check_subspace && (converged = false)
+        tol = feast_tolerance(fpm, T)
+        converged = state.checked_subspace ?
+            _feast_general_converged(res, lambda, M, q, state.rank, M0, tol, state.res_scale,
+                                     state.search, state.block) :
+            _feast_pairs_converged(res, lambda, M, tol, state.res_scale, state.search, N,
+                                   state.block.errors)
+        converged, check_subspace = _feast_seed_check!(state, converged, M, M0, N)
 
         if converged || loop[] >= maxloop
             M, converged = _feast_seed_check_result!(lambda, q, res, M, converged, state)
@@ -1638,16 +1630,14 @@ end
         loop[] += 1
 
         if check_subspace
-            _feast_save_seed_pairs!(state, lambda, q, res, M)
-            _feast_seeded_subspace_complex!(state.Q0)
-            copyto!(view(state.Q0, :, 1:M), view(q, :, 1:M))
-            state.active = M0
-            state.checked_subspace = true
+            _feast_refill_seed!(state, lambda, q, res, M)
         else
-            state.active = state.rank
-            copyto!(view(state.Q0, :, 1:state.rank), view(q, :, 1:state.rank))
+            M, state.known, state.active = _feast_next_trial!(state.search, state.Q0, q, lambda,
+                                                              res, M, state.rank)
+            fpm[52] = M
         end
-        _feast_apply_ritz_block!(state, M)
+        state.swept_block = _feast_sweep_block!(state.search, state.Q0, state.Xr, state.block,
+                                                M, state.active)
 
         fill!(Aq, zero(Complex{T}))
         fill!(Sq, zero(Complex{T}))
@@ -1711,6 +1701,9 @@ function _ensure_poly_rci_state!(state::FeastPolyRCIState{T}, N::Int,
     state.ncols = 0
     state.inside = 0
     state.unresolved = false
+    state.room = false
+    state.crowded = false
+    state.noise = zero(T)
     state.initialized = true
     return state
 end
@@ -1755,6 +1748,19 @@ function _feast_poly_coefficient_norms(values::AbstractMatrix{Complex{T}}, s::T,
     return norms
 end
 
+# The coefficient probes also estimate the size of each equation over the
+# search scale. Use a power-of-two diagonal D when the spread exceeds a
+# quarter of the available precision. D⁻¹ P has the same roots and right
+# eigenvectors, even when the small inverse columns mix across many rows.
+_feast_poly_row_exponents(samples::AbstractMatrix{<:Complex}) =
+    _feast_poly_row_exponents(vec(maximum(abs, samples; dims=2)))
+
+function _feast_poly_row_exponents(sizes::AbstractVector{T}) where T<:Real
+    largest = maximum(sizes)
+    isfinite(largest) && minimum(sizes) < sqrt(sqrt(eps(T))) * largest || return nothing
+    return map(s -> iszero(s) ? 0 : exponent(s), sizes)
+end
+
 # Tisseur's backward-error normalization Σ_i |λ|^i ‖A_i‖; zero when the
 # coefficient sizes are unknown.
 function _feast_poly_backward_scale(norms::AbstractVector{T}, λ) where T<:Real
@@ -1768,13 +1774,27 @@ function _feast_poly_backward_scale(norms::AbstractVector{T}, λ) where T<:Real
     return acc
 end
 
-# Did every projected moment of the first sweep cancel to quadrature error?
-function _feast_poly_moments_cancel(state::FeastPolyRCIState{T}) where T<:Real
+# Did every moment of the first sweep cancel to quadrature error?
+function _feast_poly_moments_cancel!(state::FeastPolyRCIState{T}) where T<:Real
     isempty(state.moment_mass) && return false
+    tol = T(1e-2)
     for i in eachindex(state.moment_mass)
         mass = state.moment_mass[i]
         mass > zero(T) || continue
-        norm(view(state.moments, i, :)) <= T(1e-2) * mass || return false
+        norm(view(state.moments, i, :)) <= tol * mass || return false
+    end
+    # A large row of P(z) can make the corresponding row of the inverse
+    # invisible in a global projection. Compare each available moment row
+    # with its own terms before declaring the contour empty. A disagreement
+    # calls for the companion retry when coefficients are available.
+    for i in axes(state.row_mass, 2)
+        S = i == 1 ? state.S0 : state.S1
+        for row in axes(S, 1)
+            if sum(abs, view(S, row, :)) > tol * state.row_mass[row, i]
+                state.unresolved = true
+                return false
+            end
+        end
     end
     return true
 end
@@ -1810,7 +1830,8 @@ function _feast_beyn_reduce!(state::FeastPolyRCIState{T}, rank_tol::T) where T<:
 
     scale = sigma[1]
     scale > zero(T) || return 0, nothing
-    threshold = max(rank_tol, eps(T) * maximum(size(S0))) * scale
+    state.refine && (state.noise = max(state.noise, eps(T) * scale))
+    threshold = _feast_rank_threshold(rank_tol, maximum(size(S0)), scale)
     cand = 0
     @inbounds for value in sigma
         value > threshold || break
@@ -1850,7 +1871,7 @@ end
 
 # Finite quadrature can fill the null space of S0 and turn a cancelled pair
 # into a spurious exterior Ritz value. Check that the enclosed candidates and
-# any residual-verified exterior pairs explain the first moment. This catches
+# any residual-verified exterior pairs explain the moments. This catches
 # missing directions even when S0 has full column rank. The threshold is the
 # same fraction of the quadrature terms used to recognize cancelled moments.
 function _feast_poly_missing_direction(state::FeastPolyRCIState{T}, q, res, tol) where T
@@ -1861,10 +1882,51 @@ function _feast_poly_missing_direction(state::FeastPolyRCIState{T}, q, res, tol)
     rank = count(>(sqrt(eps(T)) * maximum(diagonal)), diagonal)
     rank == size(q, 1) && return false
     probe = (F.Q' * state.probe)[1:rank]
-    image = (F.Q' * state.S1)[1:rank, :]
-    missing = view(state.moments, 2, :) - vec(probe' * image)
-    return norm(missing) > T(1e-2) * state.moment_mass[2]
+    image = F.Q' * state.S1
+    missing = view(state.moments, 2, :) - vec(probe' * view(image, 1:rank, :))
+    threshold = T(1e-2)
+    norm(missing) > threshold * state.moment_mass[2] && return true
+
+    # A row rescaling can hide an entire direction in the projected norm.
+    # Remove the represented column space and compare the unexplained part
+    # of each original row with the size of that row's quadrature terms.
+    for i in (2, 1)
+        i == 1 && mul!(image, F.Q', state.S0)
+        fill!(view(image, 1:rank, :), zero(eltype(image)))
+        lmul!(F.Q, image)
+        for row in axes(image, 1)
+            sum(abs, view(image, row, :)) > threshold * state.row_mass[row, i] && return true
+        end
+    end
+    return false
 end
+
+# Is it certain that the converged pairs are all the enclosed ones? That takes two
+# findings. Every pair must have settled on an eigenvector or be weak, or it may
+# still hide an enclosed one. And
+# M0 directions that the filter keeps as strongly as `floor`, its weakest response
+# inside the region, say nothing about any others: exterior eigenvalues next to a
+# contour node can fill them all. There was room if the first sweep left some
+# unused, if a column is so weak that any enclosed eigenvector has outgrown it by
+# now, or if all pairs have settled and one is weaker than any enclosed one.
+# (Refinement sends the unit vector of each pair to a column of S0 whose size is
+# the filter's response.)
+function _feast_poly_complete(state::FeastPolyRCIState{T}, lambda, res, tol, floor, sweeps,
+                              Zne, Wne) where T<:Real
+    M, k, N = state.inside, state.ncols, size(state.S0, 1)
+    response(j) = abs(_feast_filter_value(lambda[j], Zne, Wne, false; offset=0))
+    # Rounding errors of a pair on a contour node (response NaN) hide the others:
+    # random probes have only about 1/√N of any other eigenvector.
+    noise = max(state.noise, eps(T) * maximum(response, 1:k))
+    probes = size(state.S0, 2)
+    noise <= min(T(1e-3), _feast_weak_limit(T, N, 1, probes)) * floor || return false
+    limit = floor * _feast_weak_limit(T, N, sweeps, probes)
+    weak(j) = state.refine && isfinite(state.ritz[j]) && norm(view(state.S0, :, j)) < limit
+    all(j -> res[j] <= sqrt(tol) || weak(j), 1:k) || return false
+    return state.room || any(weak, 1:k) || any(j -> response(j) < floor, (M + 1):k)
+end
+
+_feast_poly_settled(state, res, tol) = all(<=(sqrt(tol)), view(res, 1:state.ncols))
 
 # Keep the analytic ellipse for built-in quadrature and the exact boundary of
 # a registered shape; explicit-node RCI calls instead use their supplied polygon.
@@ -1874,7 +1936,7 @@ function _feast_poly_contour(Emid::Complex{T}, r::T, fpm) where T
         contour = feast_gcontour(Emid, r, fpm)
         return contour.Zne, contour.Wne, nothing
     end
-    return contour.Zne, contour.Wne, something(contour.vertices, contour.Zne)
+    return contour.Zne, contour.Wne, _feast_membership_boundary(contour)
 end
 
 function feast_grcipevx!(ijob::Ref{Int}, dmax::Int, N::Int, Ze::Ref{Complex{T}},
@@ -1965,7 +2027,8 @@ end
 
         if boundary !== nothing
             validate_contour(Zne, Wne)
-            length(boundary) >= 3 || throw(ArgumentError("A custom polynomial contour needs at least three boundary points"))
+            boundary isa AbstractVector && length(boundary) < 3 &&
+                throw(ArgumentError("A custom polynomial contour needs at least three boundary points"))
         end
 
         if dmax < 1
@@ -2095,17 +2158,24 @@ end
                     (state.moments = Matrix{Complex{T}}(undef, dmax, M0))
                 length(state.moment_mass) == dmax ||
                     (state.moment_mass = Vector{T}(undef, dmax))
+                size(state.row_mass) == (N, min(2, dmax)) ||
+                    (state.row_mass = Matrix{T}(undef, N, min(2, dmax)))
                 length(state.projected) == M0 ||
                     (state.projected = Vector{Complex{T}}(undef, M0))
                 fill!(state.moments, zero(Complex{T}))
                 fill!(state.moment_mass, zero(T))
+                fill!(state.row_mass, zero(T))
             end
             zweight = weight * μe
             @inbounds for col in 1:M0
                 for row in 1:N
                     val = workc[row, col]
-                    S0[row, col] += weight * val
-                    S1[row, col] += zweight * val
+                    term = weight * val
+                    zterm = zweight * val
+                    S0[row, col] += term
+                    S1[row, col] += zterm
+                    state.row_mass[row, 1] += abs(term)
+                    dmax > 1 && (state.row_mass[row, 2] += abs(zterm))
                 end
             end
             # Projected moments of every order up to d-1 (see the state).
@@ -2145,7 +2215,7 @@ end
                 # (a root together with its negative, say) and this method has
                 # nothing to work with.
                 epsout[] = zero(T)
-                empty = !state.refine && _feast_poly_moments_cancel(state)
+                empty = !state.refine && _feast_poly_moments_cancel!(state)
                 info[] = empty ? Int(Feast_SUCCESS) :
                          Int(Feast_ERROR_NO_CONVERGENCE)
                 mode[] = 0
@@ -2171,7 +2241,7 @@ end
             # distance from the region.
             inside = [isfinite(λ) && (boundary === nothing ?
                       feast_inside_gcontour(λ, Emid, r; fpm=fpm) :
-                      _feast_inside_polygon(Complex{T}(λ), boundary)) for λ in λ_red]
+                      _feast_inside_boundary(Complex{T}(λ), boundary)) for λ in λ_red]
             order = sortperm(collect(1:k); by=i -> (inside[i] ? 0 : 1,
                                                     isfinite(μ_red[i]) ? abs(μ_red[i]) : T(Inf)))
             basis = view(state.basis, :, 1:k)
@@ -2186,6 +2256,7 @@ end
                 q_norm = norm(q_col)
                 q_norm > zero(T) && (q_col ./= q_norm)
             end
+            state.refine || (state.room = k < M0)
             state.ncols = k
             state.inside = M
             fpm[52] = M
@@ -2195,6 +2266,7 @@ end
             ijob[] = Int(Feast_RCI_MULT_A)
             return
         catch err
+            _feast_is_interrupt(err) && rethrow()
             @debug "Polynomial reduced eigenproblem failed" exception=err
             info[] = Int(Feast_ERROR_LAPACK)
             ijob[] = Int(Feast_RCI_DONE)
@@ -2219,6 +2291,15 @@ end
             state.probe_next = 0
             state.coeff_norms = _feast_poly_coefficient_norms(state.probe_values,
                                                               state.probe_scale, dmax)
+            # P(z)⁻¹ D samples the balanced resolvent without changing
+            # the caller's solves, explicit seed or residual requests.
+            if fpm[5] != 1
+                shifts = _feast_poly_row_exponents(state.probe_values)
+                if shifts !== nothing
+                    block = view(work, :, 1:M0)
+                    block .= _feast_scale_complex.(block, shifts)
+                end
+            end
             fill!(lambda, zero(Complex{T}))
             fill!(q, zero(Complex{T}))
             mode[] = 0
@@ -2256,13 +2337,15 @@ end
             # alone can cancel even when there are roots inside. Later sweeps
             # refine the current Ritz pairs, so an accurate exterior pair can
             # persist even when the first sweep missed an interior root.
-            empty = !state.refine && _feast_poly_moments_cancel(state)
+            empty = !state.refine && _feast_poly_moments_cancel!(state)
             # S0 cancelled to rounding while a higher moment did not: the roots
             # inside cancel in S0 (each with its negative, say), so Beyn's
             # reduced pencil has nothing to work with, and refinement only
             # corrects the pairs that pencil produced -- here rounding noise.
             lost = !empty && !state.refine && _feast_poly_first_moment_lost(state)
-            if empty || lost || state.unresolved || loop[] >= maxloop
+            # More sweeps cannot help once every pair has settled outside.
+            settled = state.refine && _feast_poly_settled(state, res, eps_tolerance)
+            if empty || lost || settled || state.unresolved || loop[] >= maxloop
                 epsout[] = zero(T)
                 mode[] = 0
                 info[] = empty && !state.unresolved ? Int(Feast_SUCCESS) : Int(Feast_ERROR_NO_CONVERGENCE)
@@ -2272,14 +2355,24 @@ end
                 return
             end
         else
+            # A full-rank moment may hide additional roots. Only a linear
+            # problem spanning all N dimensions is complete by construction;
+            # higher-degree problems can contain up to dmax*N roots.
+            saturated = M == min(N, M0) && M < dmax * N
             converged = epsout[] <= eps_tolerance && !state.unresolved
-            if converged || state.unresolved || loop[] >= maxloop
+            if converged && !saturated && k < dmax * N
+                edge = boundary isa AbstractVector ? boundary :
+                       _feast_region_boundary(T, Emid, r, fpm)
+                floor = _feast_filter_floor(edge, Zne, Wne)
+                converged = _feast_poly_complete(state, lambda, res, eps_tolerance, floor,
+                                                 loop[] + 1, Zne, Wne)
+                # More sweeps cannot help once every pair has settled.
+                state.crowded = !converged && (loop[] >= maxloop ||
+                                               _feast_poly_settled(state, res, eps_tolerance))
+            end
+            if converged || state.unresolved || state.crowded || loop[] >= maxloop
                 feast_sort_general!(lambda, q, res, M)
                 mode[] = M
-                # A full-rank moment may hide additional roots. Only a linear
-                # problem spanning all N dimensions is complete by construction;
-                # higher-degree problems can contain up to dmax*N roots.
-                saturated = M == min(N, M0) && M < dmax * N
                 info[] = saturated ? Int(Feast_ERROR_M0) :
                          converged ? Int(Feast_SUCCESS) : Int(Feast_ERROR_NO_CONVERGENCE)
                 ijob[] = Int(Feast_RCI_DONE)

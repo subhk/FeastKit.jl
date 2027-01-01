@@ -117,8 +117,9 @@ end
 ### Testing Eigenvalue Accuracy
 
 Place interval endpoints in gaps between eigenvalues. This matrix has an
-eigenvalue exactly at `1.0`, so use `1.05` as the upper endpoint to avoid
-roundoff-dependent inclusion of that eigenvalue.
+eigenvalue exactly at `1.0`. FEAST counts an eigenvalue on an endpoint as inside,
+but the reference value from `eigvals` can fall on either side of it, so use
+`1.05` as the upper endpoint.
 
 ```@example test_eigenvalues
 using Test, FeastKit, LinearAlgebra

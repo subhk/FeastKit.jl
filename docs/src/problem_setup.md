@@ -28,11 +28,11 @@ checkout instead of a registry release, run
 | Your problem | Entry point | Required structure |
 |:--|:--|:--|
 | `A*x = λ*x`, real spectrum | `feast(A, (Emin, Emax); M0)` | Real symmetric or complex Hermitian `A` |
-| `A*x = λ*B*x`, real spectrum | `feast(A, B, (Emin, Emax); M0)` | Symmetric/Hermitian `A`; matching positive-definite `B` |
+| `A*x = λ*B*x`, real spectrum | `feast(A, B, (Emin, Emax); M0)` | Symmetric/Hermitian `A`; matching positive-definite `B`, or a multiple of `I` |
 | General standard or generalized pencil | `feast_general(A, center, radius; M0)` or `feast_general(A, B, center, radius; M0)` | Square matrices; positive radius and complex center |
 | Real symmetric matrix-free problem | `feast(Aop, Bop, interval; M0, solver)` | Real operators implementing multiplication; SPD `Bop` |
 | Complex matrix-free problem | `feast_general(Aop, center, radius; M0, solver)` or the overload with `Bop` | Complex operators; omitting `Bop` uses the identity |
-| Polynomial `Σ λ^k Aₖ*x = 0` | `feast_polynomial(coeffs, center, radius; M0)` | Complex coefficients ordered `[A₀, A₁, …, Aₚ]` |
+| Polynomial `Σ λ^k Aₖ*x = 0` | `feast_polynomial(coeffs, center, radius; M0)` | Coefficients ordered `[A₀, A₁, …, Aₚ]` |
 
 Use floating-point arrays (`Float32`, `Float64`, `ComplexF32`, `ComplexF64`)
 and matching precision for `A`, `B`, and the search bounds. Low-level drivers
@@ -162,9 +162,15 @@ with a real interval. Complex entries alone do not imply a general problem.
 ## 3. Choose the region and subspace size
 
 FEAST targets a region, not a requested count of "smallest" eigenvalues.
-Choose finite `Emin < Emax`, or a complex center and positive radius. Keep
-eigenvalues away from the contour itself: a contour node near an eigenvalue
-makes the shifted system difficult or singular.
+Choose finite `Emin < Emax`, or a complex center and positive radius.
+
+The endpoints belong to the interval. An eigenvalue on `Emin` or `Emax` is found
+even when rounding puts its computed value just outside, so `(0.0, Emax)`
+includes the zero eigenvalue of a singular matrix. A complex region has no such
+rule: an eigenvalue on the contour can be counted on either side. If it lies on
+a quadrature node, the shifted system is singular and the solve ends with status
+5 or 8. Keep eigenvalues away from a complex contour, and move it slightly when
+one turns out to lie on a node.
 
 `M0` is the trial-subspace dimension, not the number guaranteed to be returned.
 Choose it larger than the expected number of eigenvalues in the region
@@ -179,6 +185,11 @@ A converged but saturated subspace with `M == M0 < N` returns
 `Feast_ERROR_M0` (2): it cannot certify that no eigenvalues were missed.
 Increase `M0` or split the region. Too few directions can also manifest as
 non-convergence (5). Small residuals alone do not establish completeness.
+`feast_general` goes on until the random vectors it started from leave no room
+for another eigenvector inside the contour. Eigenvalues close outside are hardly
+damped by the filter and take up spare columns, so make `M0` exceed the count by
+two or more. A strongly non-normal matrix, whose eigenvectors inside can be nearly
+parallel to others outside, may need about ten spare columns.
 `feast_validate_interval` supplies bounds for `A`, not an exact eigenvalue
 count, and those bounds are not bounds for a general `A*x = λ*B*x` pencil.
 For symmetric/Hermitian problems, `feast_estimate_count(A, interval; B=B,
@@ -265,7 +276,7 @@ uninitialized. Pass it as `fpm=fpm` to the solver.
 
 | Parameter | Meaning |
 |:--|:--|
-| `fpm[1]` | Logging: 0 or 1 (not 2) |
+| `fpm[1]` | Solve summary: 0 none, 1 printed, -k appended to `feastk.log` |
 | `fpm[2]` | Symmetric/Hermitian half-contour node count; default 8 |
 | `fpm[8]` | General full-contour node count; default 16 |
 | `fpm[3]` | Outer tolerance exponent; default 12; precision-aware kernels floor Float32 tolerance at `sqrt(eps(Float32))` |
@@ -297,8 +308,9 @@ end
 result.lambda
 ```
 
-Use the **same raw parameter vector** in both calls, and a separate vector for
-each concurrent solve. Symmetric/Hermitian paths expect a half-contour;
+Use the **same raw parameter vector** in both calls. Registering the contour
+writes to it, so concurrent `with_custom_contour` blocks need separate vectors;
+other concurrent solves can share one. Symmetric/Hermitian paths expect a half-contour;
 do not append conjugates or double weights yourself. General problems expect
 a full closed contour with weights including `dz/(2π*im)`.
 See [Custom Contours](custom_contours.md) for full-contour construction and
@@ -308,7 +320,7 @@ selection semantics. These setup examples explicitly use the serial backend.
 
 For `(K + λ*C + λ²*M)*x=0`, supply `[K,C,M]`, not the reverse order.
 Even symmetric coefficients can produce complex roots. The assembled
-`feast_polynomial` convenience interface requires complex coefficients and
+`feast_polynomial` convenience interface accepts real or complex coefficients and
 builds a dense companion pencil, including when coefficients are sparse.
 
 ```@example setup_polynomial

@@ -24,18 +24,25 @@ preconditioning, restart size, and the iterations required for each shift.
 | Sparse direct | Subspace buffers plus sparse shifted factors, including fill-in |
 | Matrix-free iterative | Subspace buffers, Krylov basis, preconditioner, and callback-owned storage |
 
-A single Float64 matrix uses `8N^2` bytes; a ComplexF64 matrix uses `16N^2`.
-These are individual-array sizes, not total solver-memory estimates.
-`feast_memory_estimate(N, M0, Float64)` estimates a subset of core workspaces;
-it does not include all matrices, factorization caches, backend copies, or
-iterative-solver storage.
+A single Float64 matrix uses `8N^2` bytes and a ComplexF64 matrix uses `16N^2`.
+`feast_memory_estimate(N, M0, Float64)` estimates a subset of core workspaces.
+Budget separately for input matrices, factorization caches, backend copies
+and iterative-solver storage.
+
+For a standard problem, call `feast(A, interval)` or
+`feast_general(A, center, radius)`. The solvers keep the identity implicit,
+including on MPI ranks and Distributed workers. With sparse or banded
+structured `A`, the assembled solver and count estimator use sparse storage
+for the pencil. Supplying a dense mass matrix still requires scanning it
+for conversion. Supply a sparse mass matrix directly when possible.
 
 `fpm[10]=1` retains direct factorizations between sweeps. For a dense complex
 Hermitian pencil in single or double precision, the serial direct solver can
 use one LU factorization for a conjugate pair of shifts. The default interval
 contour has this pairing, which halves the number of cached factors. Mixed
 precision uses its own factorization cache. `fpm[10]=0` recomputes
-shifts and can reduce retained factor storage on supported drivers. Matrix-free
+shifts on each sweep. In threaded and Distributed real symmetric solves,
+each task or worker then needs only the factor for its current shift. Matrix-free
 methods still allocate CPU workspaces. Reducing `M0` is safe only when there
 is enough room for every enclosed eigenvalue, including multiplicity.
 
@@ -44,8 +51,12 @@ is enough room for every enclosed eigenvalue, including multiplicity.
 Use `subspace_size=:auto` when the enclosed eigenvalue count is unknown.
 For assembled matrices, a stochastic trace estimate selects the initial width
 with oversampling. The estimator performs an additional direct contour sweep,
-even if the subsequent solve uses GMRES; its factors are not retained for the
-solve. Matrix-free operators start at a small heuristic width without this
+even if the subsequent solve uses GMRES. Its factors are discarded after
+counting. With a built-in Zolotarev filter the estimate uses a separate
+16-point Gauss–Legendre half-contour because the Zolotarev response stays
+nonzero far outside the interval. The solve keeps the selected Zolotarev
+rule. Custom contours retain their supplied nodes and weights.
+Matrix-free operators start at a small heuristic width without this
 factorization step. Both paths grow when the subspace saturates, or when
 nonconvergence leaves too little oversampling above the returned count.
 
@@ -162,8 +173,10 @@ Assembled matrices default to `solver=:direct`. Use `solver=:gmres` with
 When `rtol` is omitted, iterative drivers solve each shifted system to a
 relative tolerance of `1e-3`, warm-started from its trial vector: they solve
 for the correction to the best multiple of that vector, whose right-hand side
-shrinks with the eigen-residual, so the fixed tolerance does not limit the
-outer accuracy. This applies to serial dense/sparse/banded drivers, complex MPI
+shrinks with the eigen-residual, so this tolerance does not limit the
+outer accuracy. The first sweep, over random vectors, uses a tighter tolerance:
+otherwise GMRES could overlook an eigenvector of which these hold little. If
+GMRES does not reach it, `1e-3` is enough. This applies to serial dense/sparse/banded drivers, complex MPI
 drivers, and built-in matrix-free solvers. Explicit `solver_opts.rtol` is kept
 fixed, and custom callbacks control their own accuracy. Each owning iterative driver reuses a
 Krylov workspace across nodes and refinement sweeps. Separate solves/ranks
@@ -246,10 +259,10 @@ Julia contour tasks can run. Avoid oversubscribing cores with both layers.
 Adding Julia workers does not initialize MPI. Explicit unsupported requests
 raise errors; `backend=:auto` permits fallback.
 
-Each MPI rank and distributed worker owns matrix/factorization data for its
-work. Threaded paths share some input storage but still need per-shift factors
-and work buffers. These costs do not reduce to a constant multiplier of serial
-memory. Benchmark the actual run and retain room for the selected subspace.
+Each MPI rank and distributed worker owns matrix and factorization data for its
+work. Threads share the input matrices and reuse solve buffers across shifts.
+Sparse direct solves use ComplexF64 buffers for UMFPACK, even with Float32
+inputs. Benchmark the actual run and retain room for the selected subspace.
 See [Parallel Computing](parallel_computing.md) for complete setup examples.
 
 ## Problem-Specific Optimizations
@@ -319,3 +332,7 @@ performance claims for other machines or matrices.
 The repository's `benchmark/solver_performance.jl` compares converged solves
 at fixed counts and explicit residual accuracy. Run it with
 `julia --project=docs --threads=2 benchmark/solver_performance.jl`.
+For a quick allocation check, run
+`julia --project --threads=2 benchmark/alloc_check.jl`. It measures warmed
+serial and threaded solves with inputs prepared in advance, and verifies
+the eigenvalue count, values, and residuals outside the measured call.

@@ -13,39 +13,39 @@ function sparse_problem(N)
     return A, B
 end
 
-function run_case(label, f)
+function run_case(label, f, A, B, expected)
     f()  # warm up / compile
     GC.gc()
     stats = @timed f()
+    result = stats.value
+    @assert result.converged "$label did not converge"
+    @assert result.M == length(expected) && isapprox(result.values, expected; atol=1e-9, rtol=0)
+    worst = maximum(norm(A*x - λ*(B*x)) / (norm(B*x) * max(1, abs(λ)))
+                    for (x, λ) in zip(eachcol(result.vectors), result.values))
+    @assert worst < 1e-9 "$label residual too large"
     println(rpad(label, 34), " time=", round(stats.time; digits=3),
-            "s  alloc=", round(stats.bytes / 1024^2; digits=1), " MiB")
+            "s  alloc=", round(stats.bytes / 1024^2; digits=1), " MiB",
+            "  M=", result.M, "  residual=", round(worst; sigdigits=3))
     return stats.bytes
 end
 
-N = 600
-M0 = 12
-λref = eigvals(dense_problem(N)[1])
-Emin, Emax = 0.0, λref[10] + 1e-8   # capture ~10 eigenvalues
+function main()
+    N, M0 = 600, 12
+    # Ten eigenvalues of the tridiagonal Laplacian, with the upper bound
+    # halfway to the next eigenvalue.
+    λ(k) = 2 - 2cospi(k / (N + 1))
+    expected = λ.(1:10)
+    interval = (0.0, (λ(10) + λ(11)) / 2)
+    println("Julia threads = ", Threads.nthreads(), ", BLAS threads = ", BLAS.get_num_threads())
 
-Ad, Bd = dense_problem(N)
-As, Bs = sparse_problem(N)
+    for (storage, problem, solve) in (("dense", dense_problem, pfeast_sygv!),
+                                     ("sparse", sparse_problem, pfeast_scsrgv!))
+        A, B = problem(N)
+        run_case("$solve ($storage threaded)",
+                 () -> solve(A, B, interval..., M0, feastinit().fpm), A, B, expected)
+        run_case("feast ($storage serial)",
+                 () -> feast(A, B, interval; M0), A, B, expected)
+    end
+end
 
-println("threads = ", Threads.nthreads())
-
-run_case("pfeast_sygv! (dense threaded)", () -> begin
-    fpm = zeros(Int, 64); feastinit!(fpm)
-    pfeast_sygv!(copy(Ad), copy(Bd), Emin, Emax, M0, fpm)
-end)
-
-run_case("pfeast_scsrgv! (sparse threaded)", () -> begin
-    fpm = zeros(Int, 64); feastinit!(fpm)
-    pfeast_scsrgv!(As, Bs, Emin, Emax, M0, fpm)
-end)
-
-run_case("feast (dense serial)", () -> begin
-    feast(Ad, Bd, (Emin, Emax); M0 = M0)
-end)
-
-run_case("feast (sparse serial)", () -> begin
-    feast(As, Bs, (Emin, Emax); M0 = M0)
-end)
+main()

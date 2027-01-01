@@ -3,22 +3,23 @@
 # (z*B - A) once with a sparse LU and reuse across refinement loops. The factor
 # type is taken from a sample so this works for both Float64 and Float32 inputs.
 function _pfeast_factorize_contour_sparse(A::SparseMatrixCSC{T,Int},
-                                          B::SparseMatrixCSC{T,Int},
+                                          B::Union{SparseMatrixCSC{T,Int},Nothing},
                                           Zne::Vector{Complex{T}},
                                           use_threads::Bool) where T<:Real
     ne = length(Zne)
-    f1 = lu(Zne[1] * B - A)
+    shifts = _PFeastUncachedFactors(A, B, Zne)
+    f1 = shifts[1]
     factors = Vector{typeof(f1)}(undef, ne)
     factors[1] = f1
     if use_threads && Threads.nthreads() > 1 && ne > 2
         _with_single_blas_thread() do
             Threads.@threads for e in 2:ne
-                factors[e] = lu(Zne[e] * B - A)
+                factors[e] = shifts[e]
             end
         end
     else
         for e in 2:ne
-            factors[e] = lu(Zne[e] * B - A)
+            factors[e] = shifts[e]
         end
     end
     return factors
@@ -32,11 +33,9 @@ struct _PFeastDistributedFactors
     futures::Vector{Future}
 end
 
-# Factorize one worker's share of the contour points, in its own storage.
-_pfeast_factorize_chunk(A::SparseMatrixCSC, B::SparseMatrixCSC, nodes) =
-    _pfeast_factorize_contour_sparse(A, B, nodes, false)
-_pfeast_factorize_chunk(A::Matrix, B::Matrix, nodes) =
-    _pfeast_factorize_contour(A, B, nodes, false)
+# Each worker processes its own shifts sequentially.
+_pfeast_factorize_chunk(A, B, nodes, store) =
+    _pfeast_prepare_factors(A, B, nodes, false, false, store)
 
 # On the owning worker, `fetch` of a failed remotecall returns the stored
 # RemoteException instead of throwing it.
@@ -47,7 +46,7 @@ function _pfeast_remote_failure(factors::Future)
     return sprint(showerror, cause)
 end
 
-function _pfeast_factorize_contour_distributed(A, B, nodes)
+function _pfeast_factorize_contour_distributed(A, B, nodes; store=true)
     pids = workers()[1:min(length(workers()), length(nodes))]
     # Functions and sparse factor types cannot be deserialized until the
     # package is loaded. Support the documented addprocs + feast workflow.
@@ -57,7 +56,7 @@ function _pfeast_factorize_contour_distributed(A, B, nodes)
     try
         for (pid, chunk) in zip(pids, chunks)
             push!(futures, remotecall(_pfeast_factorize_chunk, pid,
-                                      A, B, nodes[chunk]))
+                                      A, B, nodes[chunk], store))
         end
         # Report a failed factorization here, with its cause, rather than as
         # a MethodError when the stored exception reaches the first solve.
@@ -79,7 +78,7 @@ function _pfeast_project_sparse_chunk(factors::Future, rhs::AbstractMatrix,
     # This fetch occurs on the worker that owns the factorizations.
     owned = fetch(factors)
     owned isa Exception && throw(owned)
-    _pfeast_accumulate_qproj_sparse!(partial, owned, rhs, weights, false)
+    _pfeast_accumulate_qproj!(partial, owned, rhs, weights, false)
     return partial
 end
 
@@ -111,43 +110,21 @@ function _pfeast_accumulate_qproj_sparse!(Q_proj::AbstractMatrix,
 end
 
 # Sparse analogue of _pfeast_accumulate_qproj!: Q_proj = sum 2*Wne[e] *
-# (z*B - A)^{-1} (B*Q) using cached sparse factorizations and a precomputed BQ.
-# Each per-point sparse solve runs on its own thread; results are converted to
-# Complex{T} so the Float32 path (where UMFPACK promotes to ComplexF64) stays
-# type-correct.
+# (z*B - A)^{-1} (B*Q) using cached or on-demand factors and a precomputed BQ.
+# Use one solution and one accumulator per chunk. UMFPACK promotes
+# single-precision inputs, so solve in its factor type.
 function _pfeast_accumulate_qproj_sparse!(Q_proj::AbstractMatrix{Complex{T}},
-                                          factors::Vector{FAC},
+                                          factors::AbstractVector,
                                           BQ::AbstractMatrix{Complex{T}},
                                           Wne::Vector{Complex{T}},
-                                          use_threads::Bool) where {T<:Real, FAC}
-    ne = length(factors)
-    if use_threads && Threads.nthreads() > 1 && ne > 1
-        contribs = Vector{Matrix{Complex{T}}}(undef, ne)
-        _with_single_blas_thread() do
-            Threads.@threads for e in 1:ne
-                # Scale the solve result in place; assignment converts to
-                # Complex{T} only when UMFPACK promoted the eltype (Float32).
-                local Yt = factors[e] \ BQ
-                @. Yt *= 2 * Wne[e]
-                contribs[e] = Yt
-            end
-        end
-        for c in contribs
-            Q_proj .+= c
-        end
-    else
-        for e in 1:ne
-            Ys = factors[e] \ BQ
-            @. Q_proj += (2 * Wne[e]) * Ys
-        end
-    end
-    Q_proj .= real.(Q_proj)
-    return Q_proj
+                                          use_threads::Bool) where T<:Real
+    W = Complex{promote_type(T, Float64)}
+    return _pfeast_project_blocks!(Q_proj, factors, BQ, Wne, use_threads, W)
 end
 
 # The sparse halves of the storage dispatch in _pfeast_real_symmetric! (the
 # shared driver behind pfeast_sygv! and pfeast_scsrgv!, in dense.jl).
-_pfeast_factorize_contour(A::SparseMatrixCSC{T,Int}, B::SparseMatrixCSC{T,Int},
+_pfeast_factorize_contour(A::SparseMatrixCSC{T,Int}, B::Union{SparseMatrixCSC{T,Int},Nothing},
                           Zne::Vector{Complex{T}}, use_threads::Bool) where T<:Real =
     _pfeast_factorize_contour_sparse(A, B, Zne, use_threads)
 
@@ -155,12 +132,13 @@ _pfeast_accumulate_qproj!(Q_proj::AbstractMatrix, factors::AbstractVector,
                           BQ::AbstractMatrix, Wne::AbstractVector, use_threads::Bool) =
     _pfeast_accumulate_qproj_sparse!(Q_proj, factors, BQ, Wne, use_threads)
 
-function pfeast_scsrgv!(A::SparseMatrixCSC{T,Int}, B::SparseMatrixCSC{T,Int},
+function pfeast_scsrgv!(A::SparseMatrixCSC{T,Int}, B::Union{SparseMatrixCSC{T,Int},Nothing},
                         Emin::T, Emax::T, M0::Int, fpm::Vector{Int};
                         use_threads::Bool = true, verbose::Bool = false) where T<:Real
     # Parallel sparse real-symmetric generalized FEAST: cached sparse
     # factorizations with threaded or distributed contour solves, and the same
     # real Rayleigh-Ritz as pfeast_sygv! (see _pfeast_real_symmetric!).
-    return _pfeast_real_symmetric!(A, B, Emin, Emax, M0, fpm, use_threads, verbose,
-                                   "pfeast_scsrgv!")
+    result = _pfeast_real_symmetric!(A, B, Emin, Emax, M0, fpm, use_threads, verbose,
+                                     "pfeast_scsrgv!")
+    return _feast_report(result, fpm, size(A, 1), M0, Emin, Emax)
 end

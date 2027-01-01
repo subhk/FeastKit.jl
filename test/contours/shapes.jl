@@ -1,5 +1,35 @@
 using Test, FeastKit, LinearAlgebra
 
+@testset "Analytic membership between quadrature nodes" begin
+    circle = feast_circle(0.0, 1.0)
+    inside = 1.0 - 1e-7
+    A = Matrix(Diagonal(ComplexF64[0, inside, 2]))
+    result = feast(A, circle; M0=3)
+    @test result.converged && result.values ≈ [0, inside]
+
+    center, angle = 2.0 + 0.5im, 0.37
+    shape = feast_ellipse(center, 2.0, 0.5; rotation=angle, n=12)
+    for axis in (2.0, 0.5im)
+        point = center + inside * axis * cis(angle)
+        @test FeastKit._feast_inside_custom_contour(point, shape)
+        @test !FeastKit._feast_inside_custom_contour(center + (1.0 + 1e-7) * axis * cis(angle), shape)
+    end
+
+    fpm = feastinit().fpm
+    FeastKit.with_custom_contour(fpm, circle) do
+        converted = FeastKit.feast_get_custom_contour(Float32, fpm)
+        @test FeastKit._feast_inside_custom_contour(complex(prevfloat(1.0f0)), converted)
+        FeastKit._feast_with_scaled_contour(fpm, Float64, 4.0) do scaled
+            contour = FeastKit.feast_get_custom_contour(Float64, scaled)
+            @test FeastKit._feast_inside_custom_contour(complex(inside / 4), contour)
+            @test !FeastKit._feast_inside_custom_contour(complex((1.0 + 1e-7) / 4), contour)
+        end
+        coeffs = [-A, Matrix{ComplexF64}(I, 3, 3)]
+        poly = feast_grcipev!(coeffs, 1, 0.0 + 0im, 1.0, 3, fpm)
+        @test poly.converged && sort(real.(poly.values)) ≈ [0, inside]
+    end
+end
+
 @testset "Temporary contours preserve other registrations" begin
     fpm = feastinit().fpm
     outer = feast_circle(2.0, 0.5; n=16)
@@ -84,4 +114,14 @@ end
             @test all(r -> r.info == 0 && r.M == 2, getfield(sandbox, :results))
         end
     end
+end
+
+@testset "Elliptic regions with an unset rotation" begin
+    fpm = feastinit().fpm
+    inside(z) = feast_inside_gcontour(z, 0.0im, 1.0; fpm=fpm)
+    @test inside(0.99im) && !inside(1.01im)
+    fpm[18] = 50    # half as high as it is wide
+    @test inside(0.9 + 0.0im) && !inside(0.9im)
+    fpm[19] = 90
+    @test !inside(0.9 + 0.0im) && inside(0.9im)
 end

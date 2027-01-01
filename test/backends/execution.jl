@@ -26,14 +26,38 @@ end
         @test startup.M == count(x -> interval[1] <= x <= interval[2], eigvals(Matrix(A)))
         @test all(remotecall_fetch(isdefined, pid, Main, :FeastKit) for pid in workers())
 
-        @testset "Distributed parallel RCI contributions" begin
+        @testset "Distributed parallel RCI contributions, store=$store" for store in (false, true)
             f_rci = copy(fpm); feastdefault!(f_rci)
+            f_rci[10] = Int(store)
             state = ParallelFeastState{Float64}(f_rci[2], n, true, false)
             work = Matrix{Float64}(I,n,n)
             pfeast_srci!(state,n,work,zeros(ComplexF64,n,n),zeros(n,n),zeros(n,n),
                         f_rci,interval[1],interval[2],n,zeros(n),zeros(n,n),zeros(n))
             pfeast_compute_all_contour_points!(state,Matrix(A),Matrix(B),work,n)
             @test all(c -> norm(c[1]) > 0, state.moment_contributions)
+            for (pid, future) in zip(state.factors.pids, state.factors.futures)
+                cached = remotecall_fetch(pid, future) do handle
+                    local_factors = fetch(handle)
+                    local_factors[1] === local_factors[1]
+                end
+                @test cached == store
+            end
+            FeastKit._pfeast_release_factors!(state)
+            if !store
+                # A singular shift now fails on first use. The worker handles
+                # should be released even when the sweep cannot be completed.
+                Z = zeros(n, n)
+                @test_throws Distributed.RemoteException pfeast_compute_all_contour_points!(state, Z, Z, work, n)
+                @test isnothing(state.factors)
+            end
+
+            # Sparse Float32 factors use promoted solve buffers on each
+            # worker. The coordinator still receives single-precision blocks.
+            a32 = spdiagm(Float32.(2:2:2n))
+            b32 = spdiagm(fill(2f0, n))
+            r = feast_parallel(a32, b32, (0.5f0, 3.5f0); M0=6, fpm=f_rci, use_threads=false)
+            @test r.converged && r.values ≈ Float32[1, 2, 3]
+            @test eltype(r.vectors) === Float32
         end
 
         # Compare both high-level backend selection and FEAST-prefixed parallel
@@ -61,6 +85,15 @@ end
                             backend=:distributed, strict_backend=true)
         calls_highlevel = worker_calls()
         @test all(>(0), calls_highlevel)
+        for storage in (Matrix, sparse)
+            uncached = copy(fpm)
+            uncached[10] = 0
+            before = worker_calls()
+            result = feast(storage(A), storage(B), interval; M0=n, fpm=uncached,
+                           backend=:distributed, strict_backend=true)
+            @test all(worker_calls() .> before)
+            @test result.converged && result.values ≈ serial.values
+        end
         distributed_alias = pdfeast_scsrgv!(copy(A), copy(B), interval[1], interval[2],
                                             n, copy(fpm); use_threads=false)
         calls_alias = worker_calls()
@@ -81,6 +114,15 @@ end
 
         @testset "Dense problems run on the workers" begin
             Ad, Bd = Matrix(A), Matrix(B)
+            for store in (0, 1)
+                params = copy(fpm)
+                params[10] = store
+                before = worker_calls()
+                standard = feast(Ad, interval; M0=n, fpm=params, backend=:distributed)
+                @test all(worker_calls() .> before)
+                @test standard.converged && standard.values ≈ serial.values
+                @test Ad == A
+            end
             before = worker_calls()
             dense = feast(Ad, Bd, interval; M0=n, fpm=copy(fpm),
                           backend=:distributed, strict_backend=true)
@@ -92,10 +134,12 @@ end
             auto = @test_logs min_level=Base.CoreLogging.Warn feast(Ad, Bd, interval; M0=n,
                                                                   fpm=copy(fpm), backend=:auto)
             @test auto.info == serial.info && auto.M == serial.M
-            # A factorization that fails on a worker says so.
-            broken = copy(Ad); broken[1, 1] = NaN
+            # A factorization that fails on a worker says so. This pencil is
+            # singular at every contour point.
+            K, M = copy(Ad), copy(Bd)
+            K[1, :] .= 0; K[:, 1] .= 0; M[1, 1] = 0
             err = try
-                pfeast_scsrgv!(sparse(broken), sparse(Bd), interval[1], interval[2], n,
+                pfeast_scsrgv!(sparse(K), sparse(M), interval[1], interval[2], n,
                                copy(fpm); use_threads=false)
                 nothing
             catch e
@@ -115,6 +159,21 @@ end
         @eval using MPI
         @eval using Krylov
         comm = MPI.COMM_WORLD
+        function manual_mpi_available()
+            previous = FeastKit.MPI_AVAILABLE[]
+            try
+                FeastKit.MPI_AVAILABLE[] = true
+                return mpi_available()
+            finally
+                FeastKit.MPI_AVAILABLE[] = previous
+            end
+        end
+        if !MPI.Initialized()
+            @test !FeastKit.mpi_feast_available()
+            @test !manual_mpi_available()
+            @test_throws ArgumentError mpi_feast(spdiagm(ones(4)), (0.5, 1.5); M0=4, comm)
+            @test_throws ArgumentError mpi_feast(Matrix{ComplexF64}(I, 4, 4), (0.5, 1.5); M0=4, comm)
+        end
         # Explicit dense MPI solves support first-use initialization, including
         # when sizing the subspace requires a collective before the solve.
         startup = feast(Matrix(Diagonal([1., 2., 3.])), (0.5, 1.5);
@@ -123,6 +182,17 @@ end
         rank = MPI.Comm_rank(comm)
         nranks = MPI.Comm_size(comm)
         @test nranks > 1
+        @test FeastKit.mpi_feast_available()
+        withenv("FEASTKIT_ENABLE_MPI" => nothing) do
+            @test manual_mpi_available()
+        end
+        @testset "Invalid MPI communicator or root" begin
+            A0 = Matrix(Diagonal([1., 2., 3.]))
+            for root in (-1, nranks)
+                @test_throws ArgumentError mpi_feast(A0, (0.5, 1.5); M0=3, comm, root)
+            end
+            @test_throws ArgumentError mpi_feast(A0, (0.5, 1.5); M0=3, comm=MPI.COMM_NULL)
+        end
 
         @testset "Narrow translated MPI interval" for storage in (Matrix, sparse), T in (Float64, ComplexF64)
             shift = 1e13
@@ -373,6 +443,22 @@ end
         test_mpi_api(comm)
         rank == 0 && println("MPI backend verified on $nranks ranks")
         MPI.Finalize()
+        @testset "Finalized MPI cannot be selected or restarted" begin
+            @test MPI.Finalized()
+            withenv("FEASTKIT_ENABLE_MPI" => "true") do
+                @test !FeastKit.mpi_feast_available()
+                @test !mpi_available()
+                @test !manual_mpi_available()
+                @test !FeastKit._mpi_backend_ready(comm)
+                @test determine_parallel_backend(:auto) != :mpi
+                @test determine_parallel_backend(:auto, comm) != :mpi
+                @test_throws ArgumentError FeastKit.mpi_feast_init()
+                A0 = Matrix(Diagonal([1., 2., 3.]))
+                @test_throws ArgumentError mpi_feast(A0, (0.5, 1.5); M0=3, comm)
+                @test_throws ArgumentError feast(A0, (0.5, 1.5); M0=3, backend=:mpi, comm)
+                @test feast(A0, (0.5, 1.5); M0=3, backend=:auto).values ≈ [1.]
+            end
+        end
     else
         @info "Skipping MPI backend execution test (run under mpiexec with FEASTKIT_TEST_MPI=true)"
     end

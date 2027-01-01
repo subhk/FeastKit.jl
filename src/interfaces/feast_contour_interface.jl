@@ -17,7 +17,7 @@ function _feast_contour_setup(contour::FeastContour, fpm, quadrature_points)
     isfinite(radius) && radius > 0 || throw(ArgumentError("Contour must enclose a finite, nonzero region"))
     # Full-contour weights are already provided. The enclosing circle only
     # satisfies the legacy driver's arguments; membership uses the contour.
-    params = copy(_ensure_feast_parameters(fpm))
+    params = _ensure_feast_parameters(fpm)
     # This call owns a fresh registration, even when fpm was copied from an
     # active solve. Do not temporarily remove another caller's contour.
     params[29] = 0
@@ -57,7 +57,7 @@ function feast(A::Union{AbstractMatrix,MatrixFreeOperator{<:Complex}},
 end
 
 function feast_custom_contour(nodes::Vector{Complex{T}},
-                             A::AbstractMatrix, B::AbstractMatrix,
+                             A::AbstractMatrix, B::Union{AbstractMatrix,Nothing},
                              interval::Tuple{T,T};
                              M0::Int = 10,
                              fpm::Union{Vector{Int}, FeastParameters, Nothing} = nothing) where T<:Real
@@ -68,7 +68,7 @@ function feast_custom_contour(nodes::Vector{Complex{T}},
     contour = feast_customcontour(nodes, params)
 
     return with_custom_contour(params, contour) do
-        feast(A, B, interval; M0=M0, fpm=params)
+        feast(_feast_matrix_args(A, B)..., interval; M0=M0, fpm=params)
     end
 end
 
@@ -77,8 +77,5 @@ function feast_custom_contour(nodes::Vector{Complex{T}},
                              interval::Tuple{T,T};
                              M0::Int = 10,
                              fpm::Union{Vector{Int}, FeastParameters, Nothing} = nothing) where T<:Real
-    N = size(A, 1)
-    B = isa(A, SparseMatrixCSC) ? spdiagm(0 => fill(one(eltype(A)), N)) :
-        Matrix{eltype(A)}(I, N, N)
-    return feast_custom_contour(nodes, A, B, interval; M0=M0, fpm=fpm)
+    return feast_custom_contour(nodes, A, nothing, interval; M0, fpm)
 end

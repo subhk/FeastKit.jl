@@ -128,7 +128,7 @@ fpm = feastinit()
 
 # Customize parameters
 feast_set_defaults!(fpm.fpm, 
-                   print_level=1,
+                   print_level=1,          # Print a summary of the solve
                    integration_points=16,  # More integration points
                    tolerance_exp=14,       # Higher precision
                    max_refinement=30)      # More refinement loops
@@ -448,7 +448,7 @@ generalized problems they are `B`-orthogonal but not `B`-normalized.
 - `info = 2`: Invalid or saturated search subspace; increase `subspace_size` or narrow the region
 - `info = 3`: Invalid search interval (Emin >= Emax)
 - `info = 4`: Invalid center/radius for complex problems
-- `info = 5`: No convergence achieved
+- `info = 5`: No convergence achieved; increase `subspace_size` or the number of refinement loops
 - `info = 6`: Memory allocation error
 - `info = 7`: Internal error
 - `info = 8`: LAPACK error

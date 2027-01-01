@@ -496,7 +496,7 @@ end
 # switch to MPI only when the caller passes a communicator.
 for (prefix, RT) in ((:ps, Float32), (:pd, Float64))
     @eval begin
-        function $(Symbol(prefix, "feast_sygv!"))(A::Matrix{$RT}, B::Matrix{$RT},
+        function $(Symbol(prefix, "feast_sygv!"))(A::Matrix{$RT}, B::Union{Matrix{$RT},Nothing},
                                                   Emin::$RT, Emax::$RT, M0::Int, fpm::Vector{Int};
                                                   use_threads::Bool=true,
                                                   verbose::Bool=false,
@@ -514,12 +514,11 @@ for (prefix, RT) in ((:ps, Float32), (:pd, Float64))
         function $(Symbol(prefix, "feast_syev!"))(A::Matrix{$RT},
                                                   Emin::$RT, Emax::$RT, M0::Int, fpm::Vector{Int};
                                                   kwargs...)
-            B = Matrix{$RT}(I, size(A, 1), size(A, 1))
-            return $(Symbol(prefix, "feast_sygv!"))(A, B, Emin, Emax, M0, fpm; kwargs...)
+            return $(Symbol(prefix, "feast_sygv!"))(A, nothing, Emin, Emax, M0, fpm; kwargs...)
         end
 
         function $(Symbol(prefix, "feast_scsrgv!"))(A::SparseMatrixCSC{$RT,Int},
-                                                    B::SparseMatrixCSC{$RT,Int},
+                                                    B::Union{SparseMatrixCSC{$RT,Int},Nothing},
                                                     Emin::$RT, Emax::$RT, M0::Int, fpm::Vector{Int};
                                                     use_threads::Bool=true,
                                                     verbose::Bool=false,
@@ -537,8 +536,7 @@ for (prefix, RT) in ((:ps, Float32), (:pd, Float64))
         function $(Symbol(prefix, "feast_scsrev!"))(A::SparseMatrixCSC{$RT,Int},
                                                     Emin::$RT, Emax::$RT, M0::Int, fpm::Vector{Int};
                                                     kwargs...)
-            B = spdiagm(0 => ones($RT, size(A, 1)))
-            return $(Symbol(prefix, "feast_scsrgv!"))(A, B, Emin, Emax, M0, fpm; kwargs...)
+            return $(Symbol(prefix, "feast_scsrgv!"))(A, nothing, Emin, Emax, M0, fpm; kwargs...)
         end
 
         function $(Symbol(prefix, "feast_srci!"))(state,
@@ -606,13 +604,8 @@ for (prefix, RT) in ((:pc, Float32), (:pz, Float64))
                                    solver_maxiter=solver_maxiter,
                                    solver_restart=solver_restart)
             end
-            B = Matrix{Complex{$RT}}(I, size(A, 1), size(A, 1))
-            return $(Symbol(prefix, "feast_hegv!"))(A, B, Emin, Emax, M0, fpm;
-                                                    comm=comm, root=root,
-                                                    solver=solver,
-                                                    solver_tol=solver_tol,
-                                                    solver_maxiter=solver_maxiter,
-                                                    solver_restart=solver_restart)
+            return mpi_feast_heev!(A, Emin, Emax, M0, fpm; comm, root, solver,
+                                   solver_tol, solver_maxiter, solver_restart)
         end
 
         function $(Symbol(prefix, "feast_gegv!"))(A::Matrix{Complex{$RT}},
@@ -657,13 +650,8 @@ for (prefix, RT) in ((:pc, Float32), (:pz, Float64))
                                    solver_maxiter=solver_maxiter,
                                    solver_restart=solver_restart)
             end
-            B = Matrix{Complex{$RT}}(I, size(A, 1), size(A, 1))
-            return $(Symbol(prefix, "feast_gegv!"))(A, B, Emid, r, M0, fpm;
-                                                    comm=comm, root=root,
-                                                    solver=solver,
-                                                    solver_tol=solver_tol,
-                                                    solver_maxiter=solver_maxiter,
-                                                    solver_restart=solver_restart)
+            return mpi_feast_geev!(A, Emid, r, M0, fpm; comm, root, solver,
+                                   solver_tol, solver_maxiter, solver_restart)
         end
 
         function $(Symbol(prefix, "feast_hcsrgv!"))(A::SparseMatrixCSC{Complex{$RT},Int},
@@ -814,12 +802,8 @@ for (prefix, RT) in ((:pci, Float32), (:pzi, Float64))
                                    solver_maxiter=solver_maxiter,
                                    solver_restart=solver_restart)
             end
-            B = Matrix{Complex{$RT}}(I, size(A, 1), size(A, 1))
-            return $(Symbol(prefix, "feast_hegv!"))(A, B, Emin, Emax, M0, fpm;
-                                                    comm=comm, root=root,
-                                                    solver_tol=solver_tol,
-                                                    solver_maxiter=solver_maxiter,
-                                                    solver_restart=solver_restart)
+            return mpi_feast_heev!(A, Emin, Emax, M0, fpm; comm, root, solver=:gmres,
+                                   solver_tol, solver_maxiter, solver_restart)
         end
 
         function $(Symbol(prefix, "feast_gegv!"))(A::Matrix{Complex{$RT}},
@@ -862,12 +846,8 @@ for (prefix, RT) in ((:pci, Float32), (:pzi, Float64))
                                    solver_maxiter=solver_maxiter,
                                    solver_restart=solver_restart)
             end
-            B = Matrix{Complex{$RT}}(I, size(A, 1), size(A, 1))
-            return $(Symbol(prefix, "feast_gegv!"))(A, B, Emid, r, M0, fpm;
-                                                    comm=comm, root=root,
-                                                    solver_tol=solver_tol,
-                                                    solver_maxiter=solver_maxiter,
-                                                    solver_restart=solver_restart)
+            return mpi_feast_geev!(A, Emid, r, M0, fpm; comm, root, solver=:gmres,
+                                   solver_tol, solver_maxiter, solver_restart)
         end
 
         function $(Symbol(prefix, "feast_hcsrgv!"))(A::SparseMatrixCSC{Complex{$RT},Int},

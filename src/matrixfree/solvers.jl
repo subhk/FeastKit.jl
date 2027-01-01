@@ -98,6 +98,29 @@ function create_iterative_solver(A_op::MatrixFreeOperator{T},
         end, (N,N))
     end
 
+    gmres!(rtol) = _feast_gmres!(gmres_workspace, shifted_op, xj; restart=true, rtol,
+                                 atol=zero(rtol), preconditioner=scaled_preconditioner, itmax=maxiter)
+
+    # Solve for the right-hand side in xj. Did it converge?
+    function solve_column!(y, rtol)
+        if solver_type == :bicgstab
+            converged = _feast_bicgstab!(bicgstab_workspace, shifted_op, xj; rtol, atol=zero(rtol),
+                                         preconditioner=scaled_preconditioner, itmax=maxiter)
+            result = _feast_bicgstab_solution(bicgstab_workspace)
+            if all(isfinite, result)
+                copyto!(y, result)
+                return converged
+            end
+            # BiCGSTAB can break down after an exact first step
+            # (including with an exact inverse preconditioner),
+            # forming 0/0 in its stabilization step. Retry that RHS
+            # with GMRES rather than feeding NaNs to the projector.
+        end
+        converged = gmres!(rtol)
+        copyto!(y, _feast_gmres_solution(gmres_workspace))
+        return converged
+    end
+
     # The closure below must not call CT or RT: a captured type is stored as a
     # DataType, so each such call is a dynamic dispatch that boxes its result --
     # once per RHS element in the conversion loop. Convert through the typed
@@ -108,7 +131,7 @@ function create_iterative_solver(A_op::MatrixFreeOperator{T},
         current_shift[] = z
         inner_tol = tolerance_ref === nothing ? rtol_value :
                     oftype(rtol_value, tolerance_ref[])
-        atol = zero(rtol_value)
+        usual_tol = tolerance_ref === nothing ? inner_tol : oftype(rtol_value, _FEAST_INNER_TOL)
         M0 = size(X, 2)
         for j in 1:M0
             # Convert RHS to complex since z is complex (Krylov needs matching types)
@@ -124,33 +147,10 @@ function create_iterative_solver(A_op::MatrixFreeOperator{T},
                 continue
             end
             xj ./= rhs_scale[]
-            if solver_type == :gmres
-                converged = _feast_gmres!(gmres_workspace, shifted_op, xj;
-                                          restart=true,
-                                          rtol=inner_tol,
-                                          atol=atol,
-                                          preconditioner=scaled_preconditioner,
-                                          itmax=maxiter)
-                copyto!(view(Y, :, j), _feast_gmres_solution(gmres_workspace))
-            elseif solver_type == :bicgstab
-                converged = _feast_bicgstab!(bicgstab_workspace, shifted_op, xj;
-                                                    rtol=inner_tol, atol=atol,
-                                                    preconditioner=scaled_preconditioner,
-                                                    itmax=maxiter)
-                result = _feast_bicgstab_solution(bicgstab_workspace)
-                if all(isfinite, result)
-                    copyto!(view(Y, :, j), result)
-                else
-                    # BiCGSTAB can break down after an exact first step
-                    # (including with an exact inverse preconditioner),
-                    # forming 0/0 in its stabilization step. Retry that RHS
-                    # with GMRES rather than feeding NaNs to the projector.
-                    converged = _feast_gmres!(gmres_workspace, shifted_op, xj;
-                                              restart=true, rtol=inner_tol, atol=atol,
-                                              preconditioner=scaled_preconditioner,
-                                              itmax=maxiter)
-                    copyto!(view(Y, :, j), _feast_gmres_solution(gmres_workspace))
-                end
+            converged = solve_column!(view(Y, :, j), inner_tol)
+            if !converged && inner_tol < usual_tol
+                # The tolerance for random probes may be out of reach.
+                converged = solve_column!(view(Y, :, j), usual_tol)
             end
 
             converged || throw(FeastInnerSolveFailure(solver_type, j))

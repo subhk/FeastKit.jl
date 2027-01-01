@@ -4,6 +4,46 @@
 
 ### Correctness
 
+- Both endpoints belong to a search interval. An eigenvalue on an endpoint is
+  returned whichever side rounding puts it on, so `(0.0, Emax)` includes the
+  zero eigenvalue of a singular matrix. It used to depend on the last digits,
+  with `info = 0` either way. A local Rayleigh quotient now checks borderline
+  values so a distant outlier alone cannot move a root onto an endpoint.
+- General and sparse complex-symmetric solves project a full-width starting
+  block before accepting an empty region. Nearly parallel seed columns could
+  previously hide an enclosed eigenvalue.
+- Dense and sparse companion solves and the assembled moment drivers scale
+  equations of very different sizes and check roots against the polynomial.
+  `feast_polynomial` also promotes complex integer inputs.
+- `feast_estimate_count` and automatic sizing use a Gauss–Legendre sweep
+  when the eigensolver uses Zolotarev quadrature. The nonzero filter
+  response at infinity could dominate the count on large matrices.
+- `feast_grationalx` uses the argument order `(nodes, weights, values)` for
+  mixed precisions. `feast_customcontour` reduces Fourier phases before
+  evaluation and sums in at least double precision.
+- The threaded and Distributed real symmetric drivers and parallel RCI
+  adapter honor `fpm[10] = 0` by recomputing shifts on demand.
+- An eigenvalue very close to a contour node no longer hides the others. The
+  filter amplifies it by many orders of magnitude, after which the rest of the
+  region looked negligible. The general, complex-symmetric and polynomial moment
+  solvers could then return too few eigenvalues with `info = 0`; the general
+  solver did so in most tests with an eigenvalue `1e-9` from a node. With an
+  eigenvalue exactly on a node, the solve ends as `info = 5` with a warning to
+  move the contour, or as `info = 8`.
+- `feast_srcipev!` and `feast_grcipev!` could miss enclosed roots of a polynomial of
+  degree 2 or higher with `info = 0` when eigenvectors of its roots depend on
+  each other. A decoupled cubic with the roots 0.6 and -0.9 in the unit disc and
+  1.1 outside gave one root. The methods that take the coefficients now compare a
+  result with the contour integral that counts the roots.
+- The same two methods gave up with `info = 5` on most regions without roots, on
+  discs that hold roots together with their negatives, and often when roots share
+  an eigenvector. They now solve a companion pencil whenever the contour moments
+  do not settle the answer.
+- An interval whose only eigenvalues lie very close to its endpoints is no longer
+  reported as empty while their Ritz values are still approaching from outside.
+- Interval solves in single precision or with a loose tolerance could return too
+  few eigenvalues with `info = 0` when a cluster about as narrow as the tolerance
+  lies across an endpoint. It happened in 8% of such tests.
 - Residuals are now measured against the spectral scale of the pencil,
   `‖Ax - λBx‖ / (‖Bx‖ max(|λ|, σ))`, instead of a fixed floor of 1. The old
   floor made the convergence test absolute for small-magnitude problems, so a
@@ -17,10 +57,22 @@
   and no longer counted. They used to block convergence for the whole loop
   budget (`info = 5`) or be returned as eigenvalues, including by
   `eigvals_feast` and `eigen_feast`.
-- For non-Hermitian and complex-symmetric problems, a spurious pair built by
-  the oblique Rayleigh-Ritz from an in-region eigenvector plus an unresolved
-  conjugate pair is also recognized: the filter restricted to the subspace
-  shows no more in-region directions than converged pairs.
+- General and complex-symmetric solvers could miss enclosed eigenvalues with
+  `info = 0` when many others lie close outside the contour, or when
+  eigenvectors are nearly parallel. It happened in 1% of such tests with one to
+  four spare columns in `M0`. These solvers now keep track of what the contour
+  sweeps make of the random vectors they start from, and accept a result only
+  once these leave no room for another enclosed eigenvector. That also
+  recognizes the spurious pairs of an oblique Rayleigh-Ritz projection.
+- Eigenvalues near the corners of a polygonal contour, such as one from
+  `feast_rectangle`, could be missed with `info = 0`, also by the polynomial
+  solvers. The filter is weakest there.
+- Interval solves with one or two columns in `M0` could report an eigenvalue-free
+  interval with `info = 0` when the start vectors happened to hold little of an
+  enclosed eigenvector. GMRES can stop before it has noticed such an eigenvector,
+  so its default tolerance is now tighter in the first sweep.
+- General solves in a region of unit size around `1e13` ended as `info = 5` in 12%
+  of tests, and in rare cases returned one pair too many.
 - Polynomial eigenproblems no longer depend on units. The companion-based
   solvers (`feast_polynomial`, `feast_gepev!` and relatives, the sparse
   `*csrpev!` family) balance the coefficients before linearizing, and the
@@ -40,17 +92,13 @@
   warm-started, see below); its GMRES options are now keywords.
 - The sparse complex-symmetric solver keeps a caller's `initial_subspace`
   instead of overwriting it.
-- An empty Ritz set is taken as an empty search region only once the subspace
-  has converged outside it: the nearest Ritz pair has converged and stopped
-  moving, the filter is negligible wherever the Ritz values are, or the
-  filtered block itself is negligible. For a non-Hermitian pencil the settled
-  subspace must also hold a converged pair that the filter amplifies less than
-  anything inside the region, or have been kept less than that as a whole,
-  because an eigenvalue just outside the contour, near a node, can be amplified
-  more than the region itself. This applies to every driver. It fixes
+- An empty Ritz set is taken as an empty search region only once an enclosed
+  eigenvector would have shown, in every driver. This fixes
   `info = 0, M = 0` for intervals beside more eigenvalues than `M0` and for
   strongly non-normal pencils with `M0` below the eigenvalue count (none in
-  1,200 such fuzz cases, against about 90 before).
+  1,200 such fuzz cases, against about 90 before). It also fixes generalized
+  problems with a single column, which reported some regions with one or more
+  eigenvalues as empty.
 - Defective eigenvalues keep their algebraic multiplicity in the general and
   complex-symmetric solvers. The Ritz vectors of a Jordan block of size k
   converge to within about eps^(1/k) of each other, and the rank compression of
@@ -59,27 +107,32 @@
   tested), and the complex-symmetric ones, whose Rayleigh quotient
   `xᵀAx / xᵀx` is 0/0 at such an eigenvector, stopped converging. A nearly
   dependent block of in-region Ritz vectors is now swept through an orthonormal
-  basis of its span. As with LAPACK, the k copies agree only to about
-  eps^(1/k) and their eigenvectors are nearly parallel.
+  basis of its span. GMRES solves combine this basis for their warm start; most
+  of them ended as `info = 5` before. In single precision there could be one pair
+  too many next to a defective eigenvalue. As with LAPACK, the k copies agree
+  only to about eps^(1/k) and their eigenvectors are nearly parallel.
 - The spurious-pair screen compares a pair's filter response with the filter's
   value at its own Ritz value, so rescaled weights, flat ellipses and few-node
-  contours keep their eigenpairs. Near a node of a full contour, where that
-  value peaks, a pair is held to the filter's floor inside the region instead.
-  Pairs within `sqrt(tol)` of converging, and pairs whose residual bound places
-  an eigenvalue inside the region, are never screened.
+  contours keep their eigenpairs. Pairs within `sqrt(tol)` of converging, and
+  pairs whose residual bound places an eigenvalue inside the region, are never
+  screened.
 - Zolotarev quadrature (`fpm[16] = 2`) applies its constant term in every
   Hermitian driver, so the filter is the tabulated rational function. Without
   it the filter's worst response outside the interval was about twice as large
-  relative to its response inside.
+  relative to its response inside. The rules with 1 to 3 nodes are new: the old
+  filters were so flat that a typical solve took about 30 loops with 3 nodes, 90
+  with 2, and did not converge with one.
 - The polynomial moment kernel (`feast_srcipev!`, `feast_grcipev!` and their
   `x` and iterative twins) now refines: each loop corrects every Ritz pair
   through its residual instead of reproducing the first sweep's quadrature
   error. An empty contour is recognized from the moments of every order up to
   `d - 1`; when `S0` alone cancels (roots inside together with their
-  negatives), the kernel reports `info = 5` after the first sweep.
+  negatives), the kernel reports `info = 5` after the first sweep. When the
+  moments cannot settle how many roots are enclosed, the methods that take the
+  coefficients retry with a companion pencil.
 - Iterative shifted solves (`difeast_*`, `solver=:gmres`, and matrix-free
   solvers made by `create_iterative_solver`) are warm-started from the trial
-  vectors with a fixed default inner tolerance of `1e-3`. They solve for a
+  vectors with a default inner tolerance of `1e-3`. They solve for a
   correction that shrinks with the eigen-residual, so they no longer stall
   short of the default outer tolerance. The matrix-free drivers take a
   `warm_start` keyword.
@@ -120,9 +173,25 @@
   says what to convert to; they used to end in `info = 8`. NaN or infinite
   intervals are argument errors.
 - Interval solvers accept one or two half-contour points.
+- The mass matrix can be a multiple of `I`, as in `feast(A, 2I, interval)`.
+  `feast_polynomial` takes real coefficients and coefficients of mixed types,
+  and solves with a `LinearOperator` take interval endpoints of any real type.
+  These calls threw a `MethodError`.
+- `pfeast_sygv!`, `pfeast_scsrgv!`, `feast_parallel` and `mpi_feast` reject
+  matrices that are not symmetric or Hermitian, and `mpi_feast` rejects sizes
+  that do not match, as the serial drivers do. Such calls used to run and end in
+  `info = 5` or `info = 8`.
 
 ### Parallel execution
 
+- MPI and hybrid real solvers handle structured Float32 matrices with
+  sparse mass matrices in both factor cache modes. A failure on one rank
+  during input validation, probe setup or mass matrix checks now reaches
+  all ranks before any dependent broadcast or reduction.
+- MPI entry points reject finalized runtimes, null communicators and invalid
+  roots. Automatic backend selection skips MPI after shutdown.
+- MPI reductions use type-aware addition for Float16 and ComplexF16, which
+  lack a native MPI sum operation.
 - `backend=:distributed`, and `:auto` once workers exist, runs dense real
   symmetric problems on the workers instead of serially. `feast_parallel_comparison`
   skips backends that do not support the problem instead of throwing. The
@@ -132,6 +201,19 @@
 
 ### Performance
 
+- Standard parallel solves keep the identity implicit. Count estimation
+  preserves sparse pencils with dense or structured mass matrices. Endpoint
+  checks promote only the columns in the cluster being refined.
+- Sparse shifts insert missing diagonal entries directly and omit stored
+  zeros before factorization. Trial vectors are normalized in place, and
+  the default starting block also supplies the spectral scale probes.
+- Dense MPI solves factor each shifted matrix in place. Sparse direct solves
+  reuse right-hand sides, and threaded contour sweeps bound temporary storage
+  by the number of active chunks. MPI GMRES reuses projection buffers, and
+  custom contours travel in typed MPI buffers.
+- The parallel RCI adapter reuses its solution and moment matrices across
+  sweeps. Pivoted QR uses the existing matrix-product workspace when
+  compressing the filtered subspace.
 - `create_iterative_solver` no longer makes a dynamic call per right-hand-side
   element, which halves the allocations of a small matrix-free GMRES solve. The
   matrix-free drivers form `B*Q` once per contour sweep instead of at every
@@ -153,6 +235,17 @@
 
 ### Behaviour changes
 
+- `fpm[1]` has an effect: 1 prints a summary of each solve and `-k` appends it to
+  `feastk.log`. `feast_set_defaults!` now defaults to `print_level = 0`.
+- Ctrl-C stops a solve. Drivers used to catch the interrupt and return
+  `info = 8`.
+- Solvers keep the state of their loop out of the caller's `fpm`, so concurrent
+  solves can share one vector.
+- Setting `fpm[13]`, `fpm[14]`, `fpm[40]` or `fpm[43]` logs a warning, because the
+  Fortran FEAST features behind them are not implemented.
+- General solvers need spare columns in `M0` to show that nothing is missing, and
+  end as `info = 5` when these run out. Leave two or more, and about ten for a
+  strongly non-normal matrix with many eigenvalues close outside the contour.
 - General banded drivers (`feast_gbev!` and relatives) need `2ka+1` rows and
   reject upper-only storage.
 - Zolotarev quadrature is restricted to its tabulated counts (1-8, 10, 12,
@@ -166,7 +259,8 @@
 - `mixed_precision=true` densifies banded structured matrices and still
   rejects sparse storage.
 - A failing matrix-free solver callback logs a warning instead of silently
-  returning `info = 8`.
+  returning `info = 8`. A built-in iterative solver that does not converge ends
+  the solve as `info = 5`; it used to log a warning and go on.
 - Custom callbacks passed to the matrix-free drivers still receive `B*X`.
   Solvers made by `create_iterative_solver` receive warm-started right-hand
   sides; `warm_start=false` restores `B*X`.
@@ -182,6 +276,9 @@
 - `ParallelFeastState` accepts the unset contour count of `feastinit().fpm`.
 - `pfeast_rci_benchmark` reports the number of integration points its runs
   use; it printed 0.
+- `feast_inside_gcontour` treats an unset `fpm[19]` as no rotation; it rotated
+  elliptic regions by -111 degrees.
+- `feast_scsrgv_iterative!` honours `max_iter`, which it ignored.
 - Fixed the README examples, which are now executed by the test suite together
   with the example scripts; documented the differences from Fortran FEAST.
 - Removed the unused SharedArrays dependency.
@@ -197,8 +294,8 @@
 - Reuse GMRES workspaces across contour nodes and sweeps; reuse matrix-free
   BiCGSTAB workspaces across right-hand sides and shifts.
 - Default inner tolerances in general, complex-symmetric, banded,
-  matrix-free, and complex MPI solves (now a fixed `1e-3` on warm-started
-  solves, see above); explicit tolerances remain fixed.
+  matrix-free, and complex MPI solves (now `1e-3` on warm-started solves, see
+  above); explicit tolerances remain fixed.
 - Add serial/matrix-free `initial_subspace` warm starts, opt-in
   `subspace_size=:auto` with `max_subspace_size`, and full-contour count estimation.
 - Add opt-in dense serial mixed precision with Float64 residual checks and

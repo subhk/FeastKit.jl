@@ -405,7 +405,24 @@ function feastdefault!(fpm::Vector{Int})
         fpm[64] = 0
     end
 
+    _feast_warn_unsupported_parameters(fpm)
     return fpm
+end
+
+# Fortran FEAST options that have no counterpart here. They are accepted so that
+# ported parameter sets run, but asking for one of them must not go unnoticed.
+function _feast_warn_unsupported_parameters(fpm::Vector{Int})
+    fpm[13] == 0 ||
+        @warn "fpm[13]=$(fpm[13]) (customized RCI steps) is not implemented and is ignored" maxlog=1
+    fpm[14] == 1 &&
+        @warn "fpm[14]=1 (return the filtered subspace only) is not implemented; a full solve runs" maxlog=1
+    fpm[14] == 2 &&
+        @warn "fpm[14]=2 (stochastic count estimate) is not implemented; a full solve runs. Use feast_estimate_count instead" maxlog=1
+    fpm[40] == 0 ||
+        @warn "fpm[40]=$(fpm[40]) (search for extreme eigenvalues) is not implemented; the given interval is searched" maxlog=1
+    fpm[43] == 0 ||
+        @warn "fpm[43]=$(fpm[43]) (iterative IFEAST solves) is ignored. Use solver=:gmres instead" maxlog=1
+    return nothing
 end
 
 # Get tolerance for convergence

@@ -5,26 +5,25 @@ using SparseArrays
 using LinearAlgebra
 using Random
 
-# UMFPACK promotes half- and single-precision matrices to double precision.
-# Its ldiv! methods require RHS storage to match the factor, so narrow only
-# after solving.
-_feast_factor_solve!(factor, rhs) = ldiv!(factor, rhs)
-function _feast_factor_solve!(factor::SparseArrays.UMFPACK.UmfpackLU{ComplexF64},
-                              rhs::AbstractMatrix{Complex{T}}) where T<:Union{Float16,Float32}
-    wide_rhs = Matrix{ComplexF64}(rhs)
-    ldiv!(factor, wide_rhs)
-    copyto!(rhs, wide_rhs)
-    return rhs
+# UMFPACK requires separate ComplexF64 input and output for a non-allocating
+# solve. Reuse the driver's own blocks when possible and promote the RHS
+# only at the first shift of a sweep, when B*Q changes.
+function _feast_factor_buffers(A, rhs, direct=true)
+    direct && A isa SparseMatrixCSC && eltype(rhs) !== ComplexF64 || return nothing
+    src = similar(rhs, ComplexF64)
+    dest = real(eltype(rhs)) === Float64 ? nothing : similar(src)
+    return (; src, dest)
 end
 
-_feast_factor_solve!(dest, factor, rhs) = ldiv!(dest, factor, rhs)
-function _feast_factor_solve!(dest::AbstractMatrix{Complex{T}},
-                              factor::SparseArrays.UMFPACK.UmfpackLU{ComplexF64},
-                              rhs::AbstractMatrix{Complex{T}}) where T<:Union{Float16,Float32}
-    wide_rhs = Matrix{ComplexF64}(rhs)
-    ldiv!(factor, wide_rhs)
-    copyto!(dest, wide_rhs)
-    return dest
+function _feast_factor_solve!(dest, factor, rhs, buffers, first_shift)
+    buffers === nothing && return ldiv!(dest, factor, rhs)
+    cols = axes(rhs, 2)
+    src = view(buffers.src, :, cols)
+    first_shift && copyto!(src, rhs)
+    buffers.dest === nothing && return ldiv!(dest, factor, src)
+    wide = view(buffers.dest, :, cols)
+    ldiv!(wide, factor, src)
+    return copyto!(dest, wide)
 end
 
 # Shifted operator for GMRES solves on explicit sparse matrices.
@@ -116,35 +115,50 @@ end
     issymmetric(A) || throw(ArgumentError("Matrix must be complex symmetric (equal to its transpose)"))
 end
 
-function _feast_sparse_shifted_identity_minus(A::SparseMatrixCSC{Complex{T},Int},
+# Assemble z*I - A directly in CSC storage, even with missing diagonal entries.
+# Explicit off-diagonal zeros (e.g. from a SymTridiagonal) can increase
+# fill-in during factorization. Count only the entries the factor will use.
+function _feast_sparse_shifted_identity_minus(A::SparseMatrixCSC{<:Union{T,Complex{T}},Int},
                                               z::Complex{T}) where T<:Real
-    N = size(A, 1)
-    size(A, 2) == N || throw(DimensionMismatch("A must be square"))
-
-    shifted = copy(A)
-    @inbounds @simd for i in eachindex(shifted.nzval)
-        shifted.nzval[i] = -shifted.nzval[i]
+    n = size(A, 1)
+    size(A, 2) == n || throw(DimensionMismatch("A must be square"))
+    rows, vals = rowvals(A), nonzeros(A)
+    count = n
+    @inbounds for col in 1:n
+        for p in nzrange(A, col)
+            count += rows[p] != col && !iszero(vals[p])
+        end
     end
-
-    @inbounds for col in 1:N
-        diagonal_found = false
-        for p in shifted.colptr[col]:(shifted.colptr[col + 1] - 1)
-            row = shifted.rowval[p]
+    ptr = Vector{Int}(undef, n + 1)
+    indices = Vector{Int}(undef, count)
+    values = Vector{Complex{T}}(undef, count)
+    next = 1
+    cancelled = false
+    @inbounds for col in 1:n
+        ptr[col] = next
+        diag = next
+        d = z
+        for p in nzrange(A, col)
+            row = rows[p]
             if row == col
-                shifted.nzval[p] += z
-                diagonal_found = true
-                break
-            elseif row > col
-                break
+                d -= vals[p]
+            elseif !iszero(vals[p])
+                # Rows below the diagonal leave one slot for the shift.
+                dest = next + (row > col)
+                indices[dest] = row
+                values[dest] = -vals[p]
+                next += 1
+                row < col && (diag = next)
             end
         end
-
-        if !diagonal_found
-            return spdiagm(0 => fill(z, N)) - A
-        end
+        indices[diag] = col
+        values[diag] = d
+        cancelled |= iszero(d)
+        next += 1
     end
-
-    return shifted
+    ptr[n+1] = next
+    shifted = SparseMatrixCSC(n, n, ptr, indices, values)
+    return cancelled ? dropzeros!(shifted) : shifted
 end
 
 struct SparseIdentityShiftedOperator{CT<:Complex,TA<:SparseMatrixCSC}
@@ -184,7 +198,7 @@ function solve_shifted_iterative!(dest::AbstractMatrix{CT},
                                   B::SparseMatrixCSC,
                                   z::CT, tol::TR,
                                   maxiter::Int, gmres_restart::Int; workspace=nothing,
-                                  trial=nothing) where {CT<:Complex, TR<:Real}
+                                  trial=nothing, coupled::Int=0) where {CT<:Complex, TR<:Real}
     N = size(A, 1)
     buffers = workspace === nothing ? _feast_krylov_workspace(N, real(CT), gmres_restart) : workspace
     op = SparseShiftedOperator(A, B, z, buffers.tmpA, buffers.tmpB)
@@ -192,7 +206,7 @@ function solve_shifted_iterative!(dest::AbstractMatrix{CT},
     # Reuse the normalized block solver without materializing a dense matrix.
     return solve_dense_shifted!(dest, rhs, apply_shift!, :gmres,
                                 real(CT)(tol), maxiter, gmres_restart; workspace=buffers,
-                                trial=trial)
+                                trial=trial, coupled=coupled)
 end
 
 function solve_shifted_iterative_identity!(dest::AbstractMatrix{CT},
@@ -200,14 +214,14 @@ function solve_shifted_iterative_identity!(dest::AbstractMatrix{CT},
                                            A::SparseMatrixCSC,
                                            z::CT, tol::TR,
                                            maxiter::Int, gmres_restart::Int; workspace=nothing,
-                                           trial=nothing) where {CT<:Complex, TR<:Real}
+                                           trial=nothing, coupled::Int=0) where {CT<:Complex, TR<:Real}
     N = size(A, 1)
     buffers = workspace === nothing ? _feast_krylov_workspace(N, real(CT), gmres_restart) : workspace
     op = SparseIdentityShiftedOperator(A, z, buffers.tmpA)
     apply_shift! = (y, x) -> mul!(y, op, x)
     return solve_dense_shifted!(dest, rhs, apply_shift!, :gmres,
                                 real(CT)(tol), maxiter, gmres_restart; workspace=buffers,
-                                trial=trial)
+                                trial=trial, coupled=coupled)
 end
 
 """
@@ -246,7 +260,7 @@ problems.
     solver_is_iterative && !FEAST_KRYLOV_AVAILABLE[] &&
         throw(ArgumentError("Krylov.jl is required for iterative FEAST solves. Run `using Krylov` to load the FeastKitKrylovExt extension."))
     tol_value = solver_tol == 0.0 ? T(10.0^(-fpm[3])) : T(solver_tol)
-    krylov_workspace = solver_choice === :gmres ? _feast_krylov_workspace(N, T, solver_restart) : nothing
+    krylov_workspace = solver_choice === :gmres ? _feast_krylov_workspace(N, T, solver_restart, solver_tol == 0) : nothing
 
     workspace = FeastWorkspaceComplex{T}(N, M0)
     Q_basis = view(workspace.workc, :, 1:M0)
@@ -265,8 +279,8 @@ problems.
     shifted_solutions = workspace.q
     lambda_vec = Vector{Complex{T}}(undef, M0)
     res_vec = workspace.res
-
     rhs_buffer = Matrix{Complex{T}}(undef, N, M0)
+    solve_buffers = _feast_factor_buffers(A, rhs_buffer, solver_is_direct)
     Q_proj = zeros(Complex{T}, N, M0)
     AQ = Matrix{Complex{T}}(undef, N, M0)
     BQ = Matrix{Complex{T}}(undef, N, M0)
@@ -275,11 +289,11 @@ problems.
     lambda_tmp = similar(lambda_vec)
     perm = Vector{Int}(undef, M0)
     solutions_tmp = similar(shifted_solutions)
-    # A nearly dependent in-region block is swept through an orthonormal basis
-    # (see `_feast_orthonormal_ritz_block!`); these hold its Ritz vectors.
-    ritz_vectors = Matrix{Complex{T}}(undef, N, M0)
-    ritz_R = Matrix{Complex{T}}(undef, M0, M0)
-    orth_k = 0
+    # Nearly dependent Ritz vectors inside are swept through an orthonormal basis of
+    # their span (`_feast_sweep_block!`). Then this holds the Ritz vectors.
+    ritz_vectors = similar(Q_basis)
+    swept_block = false
+    block = _FeastRitzBlock{T}()
     residual_vec = Vector{Complex{T}}(undef, N)
     Bq_vec = Vector{Complex{T}}(undef, N)
 
@@ -287,8 +301,22 @@ problems.
     contour === nothing && (contour = feast_gcontour(Emid, r, fpm))
     Zne = contour.Zne
     Wne = contour.Wne
-    res_scale = _feast_residual_floor(_feast_spectral_scale(A, B, Q_basis),
+    res_scale = _feast_residual_floor(_feast_spectral_scale!(AQ, BQ, A, B, Q_basis),
                                       _feast_residual_scale(Zne))
+    search = _FeastSearch(Zne, Wne, _feast_region_boundary(T, Emid, r, fpm))
+    # A caller's vectors are followed like random ones. Once the pairs found account
+    # for all of them, random probes take over.
+    seed_checked ? _feast_start_search!(search, Q_basis) :
+                   _feast_start_search!(search, Q_basis; count=M0)
+    function refill_seed(m)
+        # Own the saved pairs, since the next sweep reuses all three arrays.
+        saved = (seed_M=m, seed_lambda=copy(lambda_vec[1:m]),
+                 seed_q=copy(shifted_solutions[:, 1:m]), seed_res=copy(res_vec[1:m]))
+        _feast_seeded_subspace_complex!(Q_basis)
+        copyto!(view(Q_basis, :, 1:m), saved.seed_q)
+        _feast_start_search!(search, view(Q_basis, :, (m + 1):M0))
+        return saved
+    end
     keep = Vector{Bool}(undef, M0)
     empty_region = false
     # fpm[10] = 1 (default) caches one factorization per contour point;
@@ -305,8 +333,8 @@ problems.
     info_code = Int(Feast_SUCCESS)
     M_found = 0
     active_dim = M0
+    known = 0   # leading trial vectors that have a Ritz value
 
-    empty_dist = -one(T)
     for loop_idx in 0:maxloop
         loop_count = loop_idx
         basis_block = view(Q_basis, :, 1:active_dim)
@@ -330,9 +358,10 @@ problems.
                         solver_factor = lu(shifted_matrix)
                         factor_cache[slot] = solver_factor
                     end
-                    _feast_factor_solve!(shifted_block, solver_factor, rhs_block)
+                    _feast_factor_solve!(shifted_block, solver_factor, rhs_block, solve_buffers, e == 1)
                     store_factors || (factor_cache[1] = nothing)
                 catch err
+                    _feast_is_interrupt(err) && rethrow()
                     info_code = Int(Feast_ERROR_LAPACK)
                     @warn "Sparse complex-symmetric direct solve failed for shift $z" exception=err
                     solve_failed = true
@@ -340,9 +369,10 @@ problems.
                 end
             else
                 success = solve_shifted_iterative!(shifted_block, rhs_block,
-                                                   A, B, z, _feast_inner_tol(solver_tol == 0.0, tol_value, epsout_val, loop_idx),
+                                                   A, B, z,
+                                                   _feast_inner_tol(solver_tol == 0, tol_value, active_dim - known, N),
                                                    solver_maxiter, solver_restart; workspace=krylov_workspace,
-                                                   trial=basis_block)
+                                                   trial=basis_block, coupled=length(search.parts))
                 if !success
                     info_code = Int(Feast_ERROR_NO_CONVERGENCE)
                     solve_failed = true
@@ -354,40 +384,40 @@ problems.
         end
         solve_failed && break
 
-        # The sweep has filtered the previous loop's Ritz vectors (Xr; Q_basis
-        # unless a dependent block was orthonormalized); their filter response
-        # separates genuine pairs from spurious ones.
-        Yr, Xr = _feast_ritz_images(Q_proj, Q_basis, ritz_vectors, ritz_R, orth_k,
-                                    active_dim, solutions_tmp)
-        filtered_ratio = norm(Yr) / norm(Xr)
-        orth_k = 0
-        if loop_idx >= _FEAST_SPURIOUS_MIN_LOOPS
-            # Complex-symmetric Rayleigh-Ritz is oblique, so also count the
-            # in-region directions of the whole subspace.
-            kept = _feast_screen_spurious!(keep, Yr, Xr, res_vec,
-                                           M_found, eps_tol, lambda_vec, Zne, Wne;
-                                           filter_rank=true, residual_scale=res_scale,
-                                           boundary=_feast_region_boundary(T, Emid, r, fpm))
-            if kept !== nothing
-                # The solves overwrote shifted_solutions; the pairs live in Xr.
-                copyto!(view(shifted_solutions, :, 1:M_found), view(Xr, :, 1:M_found))
-                M_found = _feast_compact_pairs!(lambda_vec, shifted_solutions, res_vec,
-                                                keep, M_found)
-                M_found, converged = _feast_seed_check_result!(
-                    lambda_vec, shifted_solutions, res_vec, M_found, true, seed)
-                epsout_val = M_found > 0 ? maximum(view(res_vec, 1:M_found)) : zero(T)
-                info_code = _feast_exit_info(converged, M_found, M0, N)
-                empty_region = M_found == 0
-                break
+        # The search can end with the pairs that had converged before this sweep;
+        # any other pair is a spurious mixture of eigenvectors from outside.
+        _feast_mark_converged!(keep, res_vec, lambda_vec, M_found, eps_tol, res_scale, search, N)
+        complete = _feast_follow_probes!(search, qproj_block, basis_block, view(lambda_vec, 1:known),
+                                         view(res_vec, 1:M_found), keep, res_scale)
+        ritz_basis = swept_block ? ritz_vectors : Q_basis
+        swept_block = false
+        # Width alone cannot certify a caller's first block. With room for
+        # the whole space, use the identity projection below before exiting.
+        if complete && (active_dim < N || loop_idx > 0)
+            # The solves overwrote the Ritz vectors in shifted_solutions.
+            copyto!(view(shifted_solutions, :, 1:M_found), view(ritz_basis, :, 1:M_found))
+            M_found = _feast_compact_pairs!(lambda_vec, shifted_solutions, res_vec,
+                                            keep, M_found)
+            if !seed_checked && active_dim < N && loop_idx < maxloop
+                seed = refill_seed(M_found)
+                known, active_dim, seed_checked = M_found, M0, true
+                swept_block = _feast_sweep_block!(search, Q_basis, ritz_vectors, block, M_found, active_dim)
+                continue
             end
+            M_found, converged = _feast_seed_check_result!(
+                lambda_vec, shifted_solutions, res_vec, M_found, seed_checked || active_dim == N, seed)
+            epsout_val = M_found > 0 ? maximum(view(res_vec, 1:M_found)) : zero(T)
+            info_code = _feast_exit_info(converged, M_found, M0, N)
+            empty_region = M_found == 0
+            break
         end
 
         try
             # Complex-symmetric problems use the bilinear transpose form.
             # Using adjoint here would turn this path back into the general
             # non-Hermitian projection and lose the structure we validated.
-            rank = _feast_qr_compress!(solutions_tmp, Q_proj, active_dim;
-                                       rank_tol=sqrt(eps(T)))
+            rank = _feast_projection_basis!(solutions_tmp, Q_proj, active_dim;
+                                            response=search.floor)
             if rank == 0
                 info_code = Int(Feast_ERROR_NO_CONVERGENCE)
                 break
@@ -407,6 +437,9 @@ problems.
             F = eigen(Ared_rank, Bred_rank)
             lambda_red = F.values
             v_red = F.vectors
+            block = _feast_ritz_block(search, q_rank, aq_work, bq_work, Ared_rank, Bred_rank,
+                                      lambda_red, v_red,
+                                      λ -> _feast_inside_general_region(λ, Emid, r, fpm))
 
             for idx in 1:rank
                 mul!(view(shifted_solutions, :, idx), q_rank, view(v_red, :, idx))
@@ -416,49 +449,6 @@ problems.
             M = _feast_reorder_by_gcontour!(lambda_vec, shifted_solutions, perm,
                                             lambda_tmp, solutions_tmp,
                                             Emid, r, fpm, rank)
-            if M == 0
-                if !seed_checked && loop_idx < maxloop
-                    # A caller's seed can miss the enclosed eigenvectors;
-                    # probe once with independent vectors before concluding.
-                    _feast_seeded_subspace_complex!(Q_basis)
-                    active_dim = M0
-                    seed_checked = true
-                    continue
-                end
-                # No Ritz value inside the contour. It encloses nothing only
-                # once the subspace has settled outside it; until then, filter
-                # again (see _feast_region_looks_empty).
-                center, radius = _feast_contour_extent(Zne)
-                nearest_residual(i) = _feast_pair_residual(
-                    (y, x) -> mul!(y, A, x), (y, x) -> mul!(y, B, x),
-                    view(shifted_solutions, :, i), lambda_vec[i], res_scale)
-                empty, empty_dist = _feast_region_looks_empty(
-                    view(lambda_vec, 1:rank), center, radius, Zne, Wne, false, empty_dist;
-                    real_spectrum=false, nearest_residual=nearest_residual, tol=eps_tol,
-                    boundary=_feast_region_boundary(T, Emid, r, fpm),
-                    filtered_ratio=loop_idx >= 1 ? filtered_ratio : nothing)
-                M_found = 0
-                epsout_val = zero(T)
-                if seed.seed_M > 0 && (empty || loop_idx == maxloop)
-                    # A seed check that lost every pair reports the pairs it checked.
-                    M_found = _feast_restore_seed_pairs!(lambda_vec, shifted_solutions,
-                                                         res_vec, seed)
-                    epsout_val = maximum(view(res_vec, 1:M_found))
-                    info_code = _feast_exit_info(false, M_found, M0, N)
-                    break
-                end
-                if empty || loop_idx == maxloop
-                    info_code = Int(Feast_SUCCESS)
-                    empty_region = empty && (seed_checked || rank == N)
-                    break
-                end
-                active_dim = rank
-                copyto!(view(Q_basis, :, 1:active_dim),
-                        view(shifted_solutions, :, 1:active_dim))
-                continue
-            end
-            empty_dist = -one(T)
-
             for idx in 1:rank
                 vec = view(shifted_solutions, :, idx)
                 nrm = norm(vec)
@@ -468,6 +458,34 @@ problems.
                     fill!(vec, zero(Complex{T}))
                     vec[mod1(idx, N)] = one(Complex{T})
                 end
+            end
+
+            if M == 0
+                # No Ritz value inside the contour. It encloses nothing only if the
+                # search says so; until then, filter again.
+                M_found = 0
+                epsout_val = zero(T)
+                if !seed_checked && rank < N && loop_idx < maxloop
+                    # A caller's seed can miss the enclosed eigenvectors;
+                    # probe with independent vectors before concluding.
+                    seed = refill_seed(0)
+                    known, active_dim, seed_checked = 0, M0, true
+                    continue
+                end
+                empty_region = rank == N || (seed_checked && _feast_probes_explained(
+                    search, view(shifted_solutions, :, 1:0), lambda_vec, res_vec, res_scale))
+                if seed.seed_M > 0 && (empty_region || loop_idx == maxloop)
+                    # A seed check that lost every pair reports the pairs it checked.
+                    M_found = _feast_restore_seed_pairs!(lambda_vec, shifted_solutions,
+                                                         res_vec, seed)
+                    epsout_val = maximum(view(res_vec, 1:M_found))
+                    info_code = _feast_exit_info(false, M_found, M0, N)
+                    break
+                end
+                (empty_region || loop_idx == maxloop) && break
+                _, known, active_dim = _feast_next_trial!(search, Q_basis, shifted_solutions,
+                                                          lambda_vec, res_vec, 0, rank)
+                continue
             end
 
             max_res = zero(T)
@@ -483,37 +501,35 @@ problems.
 
             epsout_val = max_res
             M_found = M
-            convergence_tol, _ = _feast_contour_residual_limits(eps_tol, res_scale, Zne)
-            converged = epsout_val <= convergence_tol
-            check_subspace = converged && !seed_checked && M < M0 && rank < N
+            converged = seed_checked ?
+                _feast_general_converged(res_vec, lambda_vec, M, shifted_solutions, rank, M0,
+                                         eps_tol, res_scale, search, block) :
+                _feast_pairs_converged(res_vec, lambda_vec, M, eps_tol, res_scale, search, N,
+                                       block.errors)
+            converged, check_subspace, seed_checked = _feast_seed_check(
+                seed_checked, seed.seed_M, converged, M, rank, M0, N)
             if check_subspace && loop_idx < maxloop
                 # Small residuals certify the pairs found from a caller's seed,
                 # not that the seed missed nothing. Keep them and refill the
                 # rest of the subspace with independent probes once.
-                seed = (seed_M=M, seed_lambda=lambda_vec[1:M],
-                        seed_q=shifted_solutions[:, 1:M], seed_res=res_vec[1:M])
-                _feast_seeded_subspace_complex!(Q_basis)
-                copyto!(view(Q_basis, :, 1:M), view(shifted_solutions, :, 1:M))
-                active_dim = M0
-                orth_k = _feast_orthonormal_ritz_block!(Q_basis, ritz_vectors, ritz_R, M,
-                                                        active_dim)
-                seed_checked = true
+                seed = refill_seed(M)
+                known, active_dim, seed_checked = M, M0, true
+                swept_block = _feast_sweep_block!(search, Q_basis, ritz_vectors, block, M, active_dim)
                 continue
             end
             if converged || loop_idx == maxloop
                 M_found, converged = _feast_seed_check_result!(
-                    lambda_vec, shifted_solutions, res_vec, M, converged && !check_subspace, seed)
+                    lambda_vec, shifted_solutions, res_vec, M, converged, seed)
                 epsout_val = maximum(view(res_vec, 1:M_found))
                 info_code = _feast_exit_info(converged, M_found, M0, N)
                 break
             end
 
-            active_dim = rank
-            copyto!(view(Q_basis, :, 1:active_dim),
-                    view(shifted_solutions, :, 1:active_dim))
-            orth_k = _feast_orthonormal_ritz_block!(Q_basis, ritz_vectors, ritz_R, M,
-                                                    active_dim)
+            M_found, known, active_dim = _feast_next_trial!(search, Q_basis, shifted_solutions,
+                                                            lambda_vec, res_vec, M, rank)
+            swept_block = _feast_sweep_block!(search, Q_basis, ritz_vectors, block, M_found, active_dim)
         catch err
+            _feast_is_interrupt(err) && rethrow()
             info_code = Int(Feast_ERROR_LAPACK)
             @warn "Reduced eigenvalue problem failed during sparse complex-symmetric FEAST" exception=err
             break
@@ -529,8 +545,9 @@ problems.
     q = shifted_solutions[:, 1:M_found]
     res = res_vec[1:M_found]
 
-    return FeastGeneralResult{T}(lambda, q, M_found, res,
-                                 info_code, epsout_val, loop_count)
+    result = FeastGeneralResult{T}(lambda, q, M_found, res,
+                                   info_code, epsout_val, loop_count)
+    return _feast_report(result, fpm, N, M0, Emid, r)
 end
 
 function feast_scsrgv!(A::SparseMatrixCSC{T,Int}, B::SparseMatrixCSC{T,Int},
@@ -719,8 +736,9 @@ function feast_gcsrgv!(A::SparseMatrixCSC{Complex{T},Int}, B::SparseMatrixCSC{Co
     solver_is_iterative && !FEAST_KRYLOV_AVAILABLE[] &&
         throw(ArgumentError("Krylov.jl is required for iterative FEAST solves. Run `using Krylov` to load the FeastKitKrylovExt extension."))
     tol_value = solver_tol == 0.0 ? T(10.0^(-fpm[3])) : T(solver_tol)
-    krylov_workspace = solver_choice === :gmres ? _feast_krylov_workspace(N, T, solver_restart) : nothing
+    krylov_workspace = solver_choice === :gmres ? _feast_krylov_workspace(N, T, solver_restart, solver_tol == 0) : nothing
     rhs_buffer = Matrix{Complex{T}}(undef, N, M0)
+    solve_buffers = _feast_factor_buffers(A, rhs_buffer, solver_is_direct)
 
     # Initialize workspace
     workspace = FeastWorkspaceComplex{T}(N, M0)
@@ -770,6 +788,7 @@ function feast_gcsrgv!(A::SparseMatrixCSC{Complex{T},Int}, B::SparseMatrixCSC{Co
                         factor_cache[current_slot] = lu(z * B - A)
                     end
                 catch err
+                    _feast_is_interrupt(err) && rethrow()
                     @debug "Sparse general shifted factorization failed" shift=z exception=err
                     info[] = Int(Feast_ERROR_LAPACK)
                     break
@@ -793,8 +812,9 @@ function feast_gcsrgv!(A::SparseMatrixCSC{Complex{T},Int}, B::SparseMatrixCSC{Co
                     break
                 end
                 try
-                    _feast_factor_solve!(workc_block, factor, rhs)
+                    _feast_factor_solve!(workc_block, factor, rhs, solve_buffers, fpm[50] == 1)
                 catch err
+                    _feast_is_interrupt(err) && rethrow()
                     @debug "Sparse general shifted solve failed" exception=err
                     info[] = Int(Feast_ERROR_LAPACK)
                     break
@@ -803,8 +823,10 @@ function feast_gcsrgv!(A::SparseMatrixCSC{Complex{T},Int}, B::SparseMatrixCSC{Co
             else
                 success = solve_shifted_iterative!(workc_block, rhs,
                                                    A, B, Ze[],
-                                                   _feast_inner_tol(solver_tol == 0.0, tol_value, epsout[], loop[]), solver_maxiter, solver_restart; workspace=krylov_workspace,
-                                                   trial=workc_block)
+                                                   _feast_inner_tol(solver_tol == 0, tol_value, _feast_new_probes(grci_state), N),
+                                                   solver_maxiter, solver_restart; workspace=krylov_workspace,
+                                                   trial=workc_block,
+                                                   coupled=length(grci_state.search.parts))
                 if !success
                     info[] = Int(Feast_ERROR_NO_CONVERGENCE)
                     break
@@ -838,7 +860,8 @@ function feast_gcsrgv!(A::SparseMatrixCSC{Complex{T},Int}, B::SparseMatrixCSC{Co
     q = q_complex[:, 1:M]
     res = workspace.res[1:M]
 
-    return FeastGeneralResult{T}(lambda, q, M, res, info[], epsout[], loop[])
+    result = FeastGeneralResult{T}(lambda, q, M, res, info[], epsout[], loop[])
+    return _feast_report(result, fpm, N, M0, Emid, r)
 end
 
 function feast_gcsrgvx!(A::SparseMatrixCSC{Complex{T},Int}, B::SparseMatrixCSC{Complex{T},Int},
@@ -1025,15 +1048,19 @@ end
 # Iterative refinement for sparse problems
 function feast_scsrgv_iterative!(A::SparseMatrixCSC{T,Int}, B::SparseMatrixCSC{T,Int},
                                  Emin::T, Emax::T, M0::Int, fpm::Vector{Int},
-                                 max_iter::Int = 3) where T<:Real
-    # Feast with iterative refinement for better accuracy
+                                 max_iter::Union{Int,Nothing} = nothing) where T<:Real
+    # Feast with iterative refinement for better accuracy. `max_iter` limits
+    # the refinement loops of this call; without it, fpm[4] does.
+    max_iter === nothing || max_iter > 0 ||
+        throw(ArgumentError("max_iter must be a positive integer"))
     # Resolve defaults first: the tolerance below reads fpm[3], which is still
     # the -111 sentinel on a freshly initialized array.
-    feastdefault!(fpm)
+    params = _feast_initial_parameters(fpm, nothing)
+    max_iter === nothing || (params[4] = max_iter)
 
-    return feast_scsrgv!(A, B, Emin, Emax, M0, fpm;
+    return feast_scsrgv!(A, B, Emin, Emax, M0, params;
                          solver=:gmres,
-                         solver_tol=10.0^(-fpm[3]),
+                         solver_tol=10.0^(-params[3]),
                          solver_maxiter=400,
                          solver_restart=30)
 end
@@ -1065,6 +1092,15 @@ function difeast_scsrgvx!(A::SparseMatrixCSC{T,Int}, B::SparseMatrixCSC{T,Int},
 end
 
 # --- Sparse polynomial FEAST ---------------------------------------------
+function _feast_scale_poly_rows(C::SparseMatrixCSC, shifts)
+    scaled = copy(C)
+    vals, rows = nonzeros(scaled), rowvals(scaled)
+    for k in eachindex(vals)
+        vals[k] = _feast_scale_complex(vals[k], shifts[rows[k]])
+    end
+    return scaled
+end
+
 # Same first-companion linearization as the dense feast_pep!, but the d·N
 # pencil is assembled from sparse blocks and handed to the sparse general
 # solver — the coefficients are never densified.
@@ -1073,6 +1109,7 @@ function _feast_sparse_pep!(coeffs::Vector{SparseMatrixCSC{Complex{T},Int}}, d::
                             fpm::Vector{Int}) where T<:Real
     N = _check_polynomial_coeffs(coeffs, d)
     CT = Complex{T}
+    coeffs = _feast_equilibrate_polynomial(coeffs)
 
     # Balance first, as the dense feast_pep! does: solve for μ = λ/γ with
     # coefficients δγ^(k-1) A_k (see _feast_polynomial_balance).
@@ -1094,9 +1131,10 @@ function _feast_sparse_pep!(coeffs::Vector{SparseMatrixCSC{Complex{T},Int}}, d::
 
     # Eigenvectors of the original problem are the first N components.
     M = result.M
-    return FeastGeneralResult{T}(γ .* result.lambda[1:M], result.q[1:N, 1:M], M,
-                                 result.res[1:M], result.info, result.epsout,
-                                 result.loop)
+    polynomial = FeastGeneralResult{T}(γ .* result.lambda[1:M], result.q[1:N, 1:M], M,
+                                       result.res[1:M], result.info, result.epsout,
+                                       result.loop)
+    return _feast_report(_feast_check_companion!(polynomial, coeffs, fpm), fpm, N, M0, Emid, r)
 end
 
 function feast_scsrpev!(A::Vector{SparseMatrixCSC{T,Int}}, d::Int,
@@ -1161,9 +1199,9 @@ keywords control the inner solver. Inner non-convergence returns
 `Feast_ERROR_NO_CONVERGENCE`.
 """
 # The shifted solves are warm-started (`warm_start=true` below), so GMRES solves
-# only for a correction that shrinks with the eigen-residual: the default fixed
-# relative tolerance of 1e-3 does not cap the outer accuracy the way a fixed
-# 1e-6 on the full right-hand side used to (near 1e-7). The stopping test is
+# only for a correction that shrinks with the eigen-residual: the default
+# relative tolerance of 1e-3 (`_feast_inner_tol`) does not cap the outer accuracy the
+# way a fixed 1e-6 on the full right-hand side used to (near 1e-7). The stopping test is
 # relative (`gmres_atol = 0`) so that it does not depend on the scale of B.
 function feast_sparse_matvec!(A_matvec!::Function, B_matvec!::Function,
                              N::Int, Emin::T, Emax::T, M0::Int,
@@ -1194,7 +1232,7 @@ function feast_sparse_matvec!(A_matvec!::Function, B_matvec!::Function,
     rhs = Vector{Complex{T}}(undef, N)
     solve_failed = Ref(false)
     krylov_workspace = _feast_gmres_workspace(N, Complex{T}; memory=gmres_restart)
-    inner_tol = Ref(gmres_rtol === nothing ? T(1e-3) : T(gmres_rtol))
+    inner_tol = Ref(gmres_rtol === nothing ? T(_FEAST_INNER_TOL) : T(gmres_rtol))
     function linear_solver(Y, z, X)
         shifted.z = z
         for j in axes(X, 2)
@@ -1208,8 +1246,11 @@ function feast_sparse_matvec!(A_matvec!::Function, B_matvec!::Function,
             end
             rhs ./= s
             rhs_scale[] = s
-            solved = _feast_gmres!(krylov_workspace, scaled_shift, rhs;
-                                   rtol=inner_tol[], atol=T(gmres_atol) / s, itmax=gmres_maxiter)
+            solve(rtol) = _feast_gmres!(krylov_workspace, scaled_shift, rhs;
+                                        rtol, atol=T(gmres_atol) / s, itmax=gmres_maxiter)
+            # The tolerance for random probes may be out of reach.
+            solved = solve(inner_tol[]) ||
+                     (gmres_rtol === nothing && inner_tol[] < _FEAST_INNER_TOL && solve(T(_FEAST_INNER_TOL)))
             if !solved
                 solve_failed[] = true
                 error("GMRES did not converge for column $j")
@@ -1217,17 +1258,20 @@ function feast_sparse_matvec!(A_matvec!::Function, B_matvec!::Function,
             copyto!(view(Y, :, j), _feast_gmres_solution(krylov_workspace))
         end
     end
+    # The status can still change below, so the summary waits until then.
+    quiet = copy(fpm)
+    quiet[1] = 0
     result = feast_matfree_srci!(A_op, B_op, (Emin,Emax), M0;
-                                 fpm=fpm, linear_solver=linear_solver,
+                                 fpm=quiet, linear_solver=linear_solver,
                                  inner_tolerance=gmres_rtol === nothing ? inner_tol : nothing,
                                  warm_start=true)
     # Keep this entry point's existing non-convergence status for inner failures.
     if solve_failed[]
-        return FeastResult{T,T}(result.lambda, result.q, result.M, result.res,
-                                Int(Feast_ERROR_NO_CONVERGENCE), result.epsout,
-                                result.loop)
+        result = FeastResult{T,T}(result.lambda, result.q, result.M, result.res,
+                                  Int(Feast_ERROR_NO_CONVERGENCE), result.epsout,
+                                  result.loop)
     end
-    return result
+    return _feast_report(result, fpm, N, M0, Emin, Emax)
 end
 
 # Convenience wrapper for sparse matrices using GMRES

@@ -77,8 +77,8 @@ The contour C encloses the eigenvalues of interest.
 Coefficient matrices may use dense, sparse, or structured storage. This
 convenience interface materializes them as dense matrices and builds a dense
 companion problem; sparse input does not make this particular solver sparse.
-For large problems, use the matrix-free polynomial interface. Coefficients
-must have complex floating-point elements for this high-level assembled call.
+For large problems, use the matrix-free polynomial interface. Coefficients can be
+real or complex and need not share a type.
 Its `M0` is multiplied by the degree when sizing the companion subspace;
 choose `M0 ≤ n`. The matrix-free convenience call uses `M0` (or
 `subspace_size`) directly in the `degree*n` companion space. The assembled
@@ -358,12 +358,17 @@ end
 ### Scaling and Conditioning
 
 `feast_polynomial`, `feast_gepev!`/`feast_hepev!`/`feast_sypev!` and the
-sparse polynomial solvers balance the coefficients before linearizing. They
-solve for `μ = λ/γ` with coefficients `δ γ^k A_k`. The variable scale `γ` is
+sparse polynomial solvers balance the coefficients before linearizing.
+When equations have very different magnitudes, the solvers scale each row
+by the same power of two across all coefficients. This preserves the roots
+and right eigenvectors. Using the resulting matrices `A_k`, they solve for
+`μ = λ/γ` with coefficients `δ γ^k A_k`. The variable scale `γ` is
 a power of two near `(‖A_0‖/‖A_d‖)^(1/d)`, and `δ` brings the largest
 scaled coefficient norm into `[1,2)`. Each coefficient is scaled directly by
-its binary exponent. A caller-supplied `solver` for the matrix-free companion
-system receives the original coefficients.
+its binary exponent. The assembled drivers check each recovered root with
+the polynomial backward error `‖P(λ)x‖ / (Σ |λ|ᵏ ‖Aₖ‖ ‖x‖)` in these
+equilibrated equations. A caller-supplied `solver` for the matrix-free
+companion system receives the original coefficients.
 
 Balancing improves numerical scaling, but does not guarantee a
 well-conditioned polynomial. The same transformation written out by hand,
@@ -593,12 +598,28 @@ feast_scsrpevx!(coeffs, degree, center, radius, M0, fpm, Zne, Wne)
 The `*pev!` and `*csrpev!` drivers linearize the polynomial into a companion
 pencil of size `degree * N` and hand it to the general solver. The
 `feast_srcipev!` and `feast_grcipev!` drivers first work directly with
-the polynomial through its contour moments. If higher moments reveal a
-direction lost from the reduced pencil, the coefficient-vector methods retry
+the polynomial through its contour moments. The coefficient-vector methods
+scale rows of very different sizes before the first sweep so that a large
+equation cannot mask a residual in a small one. The moments cannot always settle
+which roots are enclosed: a direction can cancel out of the reduced pencil, or
+roots just outside the contour can fill the columns not used by enclosed ones.
+An enclosed root can also be missing without a trace, because the `degree*N`
+roots have at most `N` independent eigenvectors. The coefficient-vector methods
+therefore compare an empty result, and any result for degree 2 or higher, with the
+number of roots given by the contour integral of `tr(P(z)⁻¹P′(z))`.
+
+When the moments leave the answer open or the count disagrees, these methods retry
 with two dense companion matrices of size `degree*N × degree*N`, using the
-original search region and `M0` columns. They check recovered vectors against
-the original polynomial. The raw reverse-communication methods return
-`Feast_ERROR_NO_CONVERGENCE` when they detect this loss of rank.
+original search region and `degree*M0` columns. They check recovered pairs
+against the original polynomial and correct a pair that misses the tolerance
+there by one Newton step. Unless it holds all `degree*N` roots, such a result with
+`M0` or more eigenvalues is still reported as `Feast_ERROR_M0`.
+
+The raw reverse-communication methods have no coefficients to count roots or
+retry with. They return `Feast_ERROR_NO_CONVERGENCE` when the moments leave the
+answer open, or `Feast_ERROR_M0` when enclosed Ritz values take up all `M0`
+columns. With degree 2 or higher, or with a single column, their `Feast_SUCCESS`
+does not prove that every enclosed root was found.
 
 ### RCI Interface
 
@@ -632,8 +653,10 @@ change.
 `feast_srcipev!` and `feast_grcipev!` recover eigenvalues from the contour
 moments `A0 = ∮ P(z)⁻¹ dz` and `A1 = ∮ z P(z)⁻¹ dz`. A disc placed so that it
 encloses a root and its negative in equal measure makes their residues cancel:
-`A0` vanishes, the reduced pencil is singular, and nothing is found. Offset the
-disc instead.
+`A0` vanishes, the reduced pencil is singular, and the moments show nothing. The
+coefficient-vector methods then fall back on the companion pencil, which takes more
+time and memory; the raw reverse-communication methods return
+`Feast_ERROR_NO_CONVERGENCE`. An offset disc keeps the moments usable.
 
 ```@example poly-contour
 using FeastKit, LinearAlgebra
@@ -668,17 +691,18 @@ away from nearby eigenvalues, or a larger `M0` all help, and
 `feast_polynomial`/`feast_gepev!` are an alternative that refines in the
 linearized space.
 
-Centred on the origin the same disc holds every root together with its
-negative, and the method has nothing to work with:
+Centred on the origin, a disc holds every root together with its negative. The
+moments have nothing to work with, so this answer comes from the companion pencil:
 
 ```@example poly-contour
-bad = feast_srcipev!(coeffs, 2, 0.0 + 0.0im, 4.0, 3, copy(fpm))
-@assert !bad.converged
-bad.M   # Symmetric-root cancellation can leave no usable moment directions
+centred = feast_srcipev!(coeffs, 2, 0.0 + 0.0im, 4.0, 3, copy(fpm))
+@assert centred.converged
+@assert isapprox(sort(real.(centred.values)), [-3, -2, -1, 1, 2, 3]; atol=1e-8)
+sort(real.(centred.values))
 ```
 
 The linearizing drivers (`feast_gepev!`, `feast_scsrpev!`, …) build a companion
-pencil instead of contour moments and are not subject to this restriction.
+pencil from the start, so the position of the disc does not matter to them.
 
 `M0` may exceed the number of eigenvalues inside the contour — which is the
 normal case, since the count is what you are trying to find out. The kernel

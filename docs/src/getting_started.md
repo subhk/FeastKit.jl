@@ -338,7 +338,7 @@ println("Estimated eigenvalue range: $bounds")
 # Step 2: Adjust FeastKit parameters
 fpm = zeros(Int, 64)
 feastinit!(fpm)
-fpm[1] = 1      # Print level (0=silent, 1=on)
+fpm[1] = 1      # Print level (0=silent, 1=print a summary)
 fpm[2] = 16     # Integration points (8-32 typical)
 fpm[3] = 12     # Tolerance: 10^(-fpm[3])
 fpm[4] = 50     # Max refinement iterations

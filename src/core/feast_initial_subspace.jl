@@ -17,14 +17,25 @@ function _feast_initial_subspace!(dest::AbstractMatrix{T}, initial) where T
         isfinite(nrm) && nrm > 0 || throw(ArgumentError("initial_subspace columns must have finite, nonzero norm"))
         view(seed, :, j) ./= nrm
     end
-    T <: Real ? _feast_seeded_subspace!(dest) : _feast_seeded_subspace_complex!(dest)
+    # Use a separate deterministic stream for padding. Verification later
+    # refills the spare columns with the ordinary initial probes.
+    if size(seed, 2) < size(dest, 2)
+        rng = MersenneTwister(hash((size(dest), :seed_padding)))
+        for j in size(seed, 2)+1:size(dest, 2)
+            column = view(dest, :, j)
+            randn!(rng, column)
+            normalize!(column)
+        end
+    end
     copyto!(view(dest, :, 1:size(seed, 2)), seed)
     return dest
 end
 
+# A solve works on its own copy of the parameters. The kernels keep their loop
+# state in fpm, so solves that run at the same time would otherwise overwrite
+# each other's. The caller's vector only has its unset entries filled in.
 function _feast_initial_parameters(fpm, initial)
-    initial === nothing && return fpm
-    params = copy(fpm)
-    params[5] = 1
+    params = copy(feastdefault!(fpm))
+    initial === nothing || (params[5] = 1)
     return params
 end

@@ -2,7 +2,9 @@ const FEAST_PARAMETERS_LENGTH = 64
 
 @inline function _ensure_feast_parameters(fpm::Union{Vector{Int},FeastParameters,Nothing})
     # High-level APIs accept nothing, a raw fpm vector, or the wrapper type. The
-    # solver kernels always receive the concrete Vector{Int} expected by FEAST.
+    # solver kernels always receive the concrete Vector{Int} expected by FEAST,
+    # and always a copy: a call never writes to the caller's parameters, so one
+    # vector can serve any number of concurrent solves.
     if fpm === nothing
         params = zeros(Int, FEAST_PARAMETERS_LENGTH)
         feastinit!(params)
@@ -11,7 +13,7 @@ const FEAST_PARAMETERS_LENGTH = 64
     vec = fpm isa FeastParameters ? fpm.fpm : fpm
     length(vec) >= FEAST_PARAMETERS_LENGTH ||
         throw(ArgumentError("fpm vector must have length ≥ $(FEAST_PARAMETERS_LENGTH)"))
-    return vec
+    return copy(vec)
 end
 
 # Shared translation from named public options to the legacy FEAST controls.
@@ -34,8 +36,6 @@ function _feast_named_parameters(fpm; tol=nothing, maxiter=nothing,
     if tol === nothing && maxiter === nothing && quadrature_points === nothing && mixed_precision === nothing
         return params
     end
-    # Named settings must not change a caller's reusable parameter vector.
-    params = copy(params)
     if tol !== nothing
         tol isa Real && !(tol isa Bool) && isfinite(tol) && 1e-16 <= tol <= 1 ||
             throw(ArgumentError("tol must be finite and between 1e-16 and 1; FEAST uses decimal tolerance exponents"))
@@ -114,7 +114,7 @@ end
 
 # Advanced configuration functions
 function feast_set_defaults!(fpm::Vector{Int};
-                            print_level::Int = 1,
+                            print_level::Int = 0,
                             integration_points::Int = 8,
                             tolerance_exp::Int = 12,
                             max_refinement::Int = 20)

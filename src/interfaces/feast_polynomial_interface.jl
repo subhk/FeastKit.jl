@@ -1,20 +1,14 @@
-# Polynomial eigenvalue problems
-function feast_polynomial(coeffs::Vector{<:AbstractMatrix{Complex{T}}},
-                         center::Complex{T}, radius::T;
-                         M0::Int = min(10, size(first(coeffs), 1)),
-                         fpm::Union{Vector{Int}, FeastParameters, Nothing} = nothing) where T<:Real
-    # Feast for polynomial eigenvalue problems
-    # P(λ) = coeffs[1] + λ*coeffs[2] + λ²*coeffs[3] + ...
-
-    # Initialize Feast parameters if not provided
-    if fpm === nothing
-        fpm = zeros(Int, 64)
-        feastinit!(fpm)
-    end
-
-    d = length(coeffs) - 1  # Degree of polynomial
-    # The companion linearization is dense; accept the public AbstractMatrix
-    # contract by materializing sparse and structured coefficients here.
-    dense_coeffs = Matrix{Complex{T}}[Matrix{Complex{T}}(A) for A in coeffs]
-    return feast_pep!(dense_coeffs, d, center, radius, M0, _ensure_feast_parameters(fpm))
+# Promote all assembled inputs together, including matching complex integer
+# coefficients and center. The companion linearization needs dense matrices.
+function feast_polynomial(coeffs::AbstractVector{<:AbstractMatrix}, center::Number, radius::Real;
+                          M0::Union{Int,Nothing}=nothing,
+                          fpm::Union{Vector{Int}, FeastParameters, Nothing}=nothing)
+    isempty(coeffs) && throw(ArgumentError("feast_polynomial needs at least one coefficient matrix"))
+    T = float(mapreduce(C -> _real_component_type(eltype(C)), promote_type, coeffs;
+                        init=promote_type(_real_component_type(typeof(center)), typeof(radius))))
+    _feast_check_supported_eltype(T)
+    width = isnothing(M0) ? min(10, size(first(coeffs), 1)) : M0
+    dense_coeffs = Matrix{Complex{T}}[Matrix{Complex{T}}(C) for C in coeffs]
+    return feast_pep!(dense_coeffs, length(coeffs) - 1, Complex{T}(center), T(radius),
+                      width, _ensure_feast_parameters(fpm))
 end

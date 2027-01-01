@@ -3,6 +3,7 @@ function mpi_feast_benchmark(A::AbstractMatrix, B::AbstractMatrix, interval::Tup
                             comm::MPI.Comm = MPI.COMM_WORLD)
     # Benchmark MPI FeastKit performance
 
+    _mpi_check_communicator(comm, 0)
     rank = MPI.Comm_rank(comm)
     nprocs = MPI.Comm_size(comm)
 
@@ -50,7 +51,7 @@ end
 # Utility: Check if MPI is available and initialized
 function mpi_feast_available()
     try
-        return MPI.Initialized()
+        return _mpi_initialized()
     catch
         return false
     end
@@ -58,9 +59,7 @@ end
 
 # Utility: Initialize MPI for FeastKit if needed
 function mpi_feast_init()
-    if !MPI.Initialized()
-        MPI.Init()
-    end
+    _mpi_check_runtime(; initialize=true)
 
     comm = MPI.COMM_WORLD
     rank = MPI.Comm_rank(comm)
@@ -75,7 +74,7 @@ end
 
 # Utility: Clean up MPI
 function mpi_feast_finalize()
-    if MPI.Initialized()
+    if _mpi_initialized()
         MPI.Finalize()
     end
 end

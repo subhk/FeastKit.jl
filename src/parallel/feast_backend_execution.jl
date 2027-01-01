@@ -1,5 +1,7 @@
 # Execution routing; backend compatibility decisions live in core/feast_backend_policy.jl.
 
+_feast_matrix_args(A, B) = B === nothing ? (A,) : (A, B)
+
 function feast_with_backend(A, B, interval, backend, M0, fpm, comm, use_threads;
                             strict_backend::Bool = false)
     # The low-level helper retains its serial fallback when MPI is unavailable.
@@ -18,16 +20,16 @@ function feast_with_backend(A, B, interval, backend, M0, fpm, comm, use_threads;
     backend = _feast_compatible_backend(backend, A, B, !strict_backend)
     if backend === :mpi
         comm_options = comm === nothing ? (;) : (; comm=comm)
-        return mpi_feast(A, B, interval; M0=M0, fpm=fpm, comm_options...)
+        return mpi_feast(_feast_matrix_args(A, B)..., interval; M0=M0, fpm=fpm, comm_options...)
     elseif backend in (:threads, :distributed)
         # The parallel drivers thread over contour points with use_threads=true
         # and distribute them over the workers otherwise.
         threaded = backend === :threads
         if A isa SparseMatrixCSC
-            return pfeast_scsrgv!(copy(A), copy(B), interval[1], interval[2], M0, fpm;
+            return pfeast_scsrgv!(A, B, interval[1], interval[2], M0, fpm;
                                   use_threads=threaded)
         end
-        return pfeast_sygv!(copy(A), copy(B), interval[1], interval[2], M0, fpm;
+        return pfeast_sygv!(A, B, interval[1], interval[2], M0, fpm;
                             use_threads=threaded)
     end
     return feast_serial(A, B, interval, M0, fpm)
@@ -41,13 +43,13 @@ end
         try
             if backend === :mpi && get(solver_options, :solver, :direct) !== :direct
                 comm_options = comm === nothing ? (;) : (; comm=comm)
-                return mpi_feast(A, B, interval; M0=M0, fpm=fpm,
+                return mpi_feast(_feast_matrix_args(A, B)..., interval; M0=M0, fpm=fpm,
                                  comm_options..., solver_options...)
             end
             return feast_with_backend(A, B, interval, backend, M0, fpm, comm, use_threads;
                                       strict_backend=!allow_backend_fallback)
         catch e
-            allow_backend_fallback || rethrow(e)
+            allow_backend_fallback && !_feast_is_interrupt(e) || rethrow()
             @warn "Backend $backend failed; falling back to serial execution" exception=e
         end
     end
@@ -65,10 +67,10 @@ end
     if backend === :mpi && _mpi_backend_ready(comm)
         try
             comm_options = comm === nothing ? (;) : (; comm=comm)
-            return mpi_feast_general(A, B, center, radius; M0=M0, fpm=fpm,
+            return mpi_feast_general(_feast_matrix_args(A, B)..., center, radius; M0=M0, fpm=fpm,
                                      comm_options..., solver_options...)
         catch e
-            allow_backend_fallback || rethrow(e)
+            allow_backend_fallback && !_feast_is_interrupt(e) || rethrow()
             @warn "MPI backend for general problems failed; falling back to serial execution" exception=e
         end
     end

@@ -21,7 +21,7 @@ end
 
 function _copy_contour(contour::FeastContour{T}) where T<:Real
     vertices = contour.vertices === nothing ? nothing : copy(contour.vertices)
-    return FeastContour{T}(copy(contour.Zne), copy(contour.Wne), vertices)
+    return FeastContour{T}(copy(contour.Zne), copy(contour.Wne), vertices, contour.ellipse)
 end
 
 function feast_distribution_type(N::Int,
@@ -176,17 +176,29 @@ function _feast_hermitian_part!(A::AbstractMatrix{Complex{T}}) where T<:Real
     return A
 end
 
+# Allow for factorization roundoff while keeping the relative cutoff bounded
+# on tall, thin blocks. In Float16, height * eps reaches one at 1024 rows.
+function _feast_rank_threshold(rank_tol::T, nrows, scale) where T
+    roundoff = min(nrows * eps(T), sqrt(eps(T)))
+    return max(rank_tol, roundoff) * scale
+end
+
 """
-    _feast_qr_compress!(basis, src, ncols; rank_tol=sqrt(eps(T)))
+    _feast_qr_compress!(basis, src, ncols; rank_tol=sqrt(eps(T)), response=Inf, scratch=nothing)
 
 Use pivoted QR to write an orthonormal basis for the numerical column space of
 `src[:, 1:ncols]` into `basis`. Returns the detected rank. `rank_tol` is a
-relative threshold against the leading `R` diagonal entry.
+threshold relative to the leading `R` diagonal entry, or to `response` if that
+is smaller: the filter can amplify an eigenvector next to a quadrature node by
+many orders of magnitude, which does not make the other ones negligible.
+The optional QR scratch must be separate from the source and basis.
 """
 function _feast_qr_compress!(basis::AbstractMatrix{Tv},
                              src::AbstractMatrix{Tv},
                              ncols::Int;
-                             rank_tol::T = sqrt(eps(T))) where {T<:Real,Tv<:Union{T,Complex{T}}}
+                             rank_tol::T = sqrt(eps(T)),
+                             response::T = T(Inf),
+                             scratch=nothing) where {T<:Real,Tv<:Union{T,Complex{T}}}
     @boundscheck begin
         0 <= ncols <= size(src, 2) || throw(BoundsError(src, (1, ncols)))
         size(basis, 1) == size(src, 1) || throw(DimensionMismatch("basis row count must match source"))
@@ -195,16 +207,24 @@ function _feast_qr_compress!(basis::AbstractMatrix{Tv},
     ncols == 0 && return 0
 
     src_block = view(src, :, 1:ncols)
-    F = qr(src_block, ColumnNorm())
-    rdiag = diag(F.R)
-    isempty(rdiag) && return 0
+    # AQ is free until the caller forms A times the new basis. Reuse it
+    # for the reflectors while preserving the filtered block for screening.
+    F = if scratch !== nothing && Tv <: LinearAlgebra.BlasFloat
+        qr!(copyto!(view(scratch, :, 1:ncols), src_block), ColumnNorm())
+    else
+        qr(src_block, ColumnNorm())
+    end
+    # The diagonal of R is already present in the packed QR storage.
+    # Accessing F.R materializes the entire triangular matrix.
+    packed = F.factors
+    isempty(packed) && return 0
 
-    scale = abs(rdiag[1])
+    scale = min(abs(packed[1, 1]), response)
     scale == zero(T) && return 0
-    threshold = max(rank_tol, eps(T) * max(size(src_block)...)) * scale
+    threshold = _feast_rank_threshold(rank_tol, max(size(src_block)...), scale)
     rank = 0
-    @inbounds for value in rdiag
-        abs(value) > threshold || break
+    @inbounds for j in 1:min(size(packed)...)
+        abs(packed[j, j]) > threshold || break
         rank += 1
     end
 
@@ -221,14 +241,145 @@ function _feast_qr_compress!(basis::AbstractMatrix{Tv},
     return rank
 end
 
+# With room for the entire space, use I for Rayleigh-Ritz. This preserves
+# directions damped below the QR cutoff and avoids moving small eigenvalues
+# across an endpoint by O(eps(T) * norm(A)) when rotating a badly scaled pencil.
+function _feast_projection_basis!(basis, filtered, ncols; kwargs...)
+    ncols == size(filtered, 1) || return _feast_qr_compress!(basis, filtered, ncols; kwargs...)
+    fill!(basis, zero(eltype(basis)))
+    @inbounds for i in 1:ncols
+        basis[i, i] = one(eltype(basis))
+    end
+    return ncols
+end
+
+# Ctrl-C asks a solve to stop. The drivers turn numerical failures into info
+# codes, but must let an interrupt through, also one that a task has wrapped.
+_feast_is_interrupt(err) = err isa InterruptException
+_feast_is_interrupt(err::TaskFailedException) = _feast_is_interrupt(err.task.result)
+_feast_is_interrupt(err::CompositeException) = any(_feast_is_interrupt, err.exceptions)
+_feast_is_interrupt(err::RemoteException) = _feast_is_interrupt(err.captured.ex)
+
+# Rounding error of a computed eigenvalue, in units of eps on the local scale.
+const _FEAST_ENDPOINT_ULPS = 16
+
+# An endpoint eigenvalue can round to either side. Use the spectral scale
+# only to select candidates for a separate Rayleigh quotient check.
+@inline function _feast_endpoint_slack(Emin::Real, Emax::Real, scale)
+    T = float(promote_type(typeof(Emin), typeof(Emax)))
+    scale === nothing && return zero(T), zero(T)
+    lo, hi = T(Emin), T(Emax)
+    half = hi/2 - lo/2
+    function slack(endpoint)
+        magnitude = max(abs(endpoint), T(scale))
+        δ = _FEAST_ENDPOINT_ULPS * eps(T) * magnitude
+        return min(δ, half / 64)
+    end
+    return slack(lo), slack(hi)
+end
+
+# Weight the row norm estimates by the support of an individual vector.
+function _feast_weighted_rows(x, rows)
+    R = promote_type(eltype(rows), Float64)
+    s = zero(R)
+    for i in eachindex(x, rows)
+        s += R(abs(x[i])) * R(rows[i])
+    end
+    return s
+end
+
+# A Ritz vector can mix an exact endpoint with a close exterior root. Both
+# Rayleigh quotients can then lie outside. Project just that cluster again,
+# away from large eigenvalues in the rest of the pencil. Use the existing
+# products, so this requires no extra operator applications or RCI jobs.
+function _feast_refine_endpoint_cluster!(lambda, vectors, pencil, perm, m,
+                                         endpoint, slack, radius)
+    near = false
+    count = 0
+    for j in 1:m
+        gap = abs(lambda[j] - endpoint)
+        near |= gap <= slack
+        if gap <= radius
+            count += 1
+            perm[count] = j
+        end
+    end
+    near && count > 1 || return
+
+    AQ, Bq, V, _ = pencil
+    cols = view(perm, 1:count)
+    W = promote_type(eltype(V), Float64)
+    Z = Matrix{W}(view(V, :, cols))
+    X = Matrix{W}(view(vectors, :, cols))
+    # Write mixed-precision products directly into the small cluster
+    # workspaces to avoid promoting all N × m entries of AQ and m × m of Bq.
+    AX = similar(X)
+    BZ = similar(Z)
+    H = X' * mul!(AX, view(AQ, :, 1:m), Z)
+    G = Z' * mul!(BZ, Bq, Z)
+    F = try
+        eigen(Hermitian((H + H') / 2), Hermitian((G + G') / 2))
+    catch err
+        # A singular reduced mass matrix cannot support this refinement.
+        # Retain the original pairs for the quotient and residual checks.
+        err isa PosDefException || err isa LinearAlgebra.LAPACKException ||
+            err isa SingularException || rethrow()
+        return
+    end
+    vectors[:, cols] .= mul!(AX, X, F.vectors)
+    V[:, cols] .= mul!(BZ, Z, F.vectors)
+    lambda[cols] .= F.values
+    return nothing
+end
+
+# Recompute x' (A Q) v / (v' Bq v), where x = Q v. Forming x first keeps
+# unrelated, large entries in A from determining the rounding allowance.
+# In the full basis Q = I, only terms supported on x contribute.
+function _feast_endpoint_quotient(pencil, x, j, value::T, endpoint) where T<:Real
+    AQ, Bq, V, rows = pencil
+    R = promote_type(T, Float64)
+    W = eltype(V) <: Complex ? Complex{R} : R
+    a = b = aabs = babs = zero(R)
+    for k in axes(V, 1)
+        vk = W(V[k, j])
+        for i in eachindex(x)
+            term = conj(W(x[i])) * W(AQ[i, k]) * vk
+            a += real(term)
+            aabs += abs(term)
+        end
+        for i in axes(V, 1)
+            term = conj(W(V[i, j])) * W(Bq[i, k]) * vk
+            b += real(term)
+            babs += abs(term)
+        end
+    end
+    b > 0 && isfinite(b) && isfinite(a) || return value
+    gap = abs(a - endpoint * b)
+    # With Q = I we see the original entries. Allow for their storage
+    # precision and the (possibly wider) quotient arithmetic. A partial
+    # projection also rounds A*Q. Even if that product nearly cancels,
+    # |x|' |A| |x| <= ‖x‖ ∑ |xᵢ| ‖A[i,:]‖ supplies a local error scale.
+    full = length(x) == size(V, 1)
+    precision = full ? eps(T) + 2eps(R) : 4eps(T)
+    allowance = precision * max(aabs, abs(endpoint) * babs)
+    if !full
+        allowance = max(allowance, (eps(T) / 2) * norm(x) * _feast_weighted_rows(x, rows))
+    end
+    return isfinite(allowance) && gap <= allowance ? T(endpoint) : T(a / b)
+end
+
 """
     _feast_reorder_by_interval!(lambda, vectors, perm, lambda_tmp,
-                                vector_tmp, Emin, Emax, M0)
+                                vector_tmp, Emin, Emax, M0; scale=nothing, pencil=nothing)
 
 Move eigenpairs with eigenvalues in `[Emin, Emax]` to the front of `lambda`
 and the matching columns of `vectors`. All scratch storage is provided by the
-caller so FEAST iterations do not allocate `inside_mask`, `findall` results, or
-temporary permuted matrix slices.
+caller for the permutation. Only a cluster requiring a second projection
+needs additional storage.
+
+`scale` is the spectral scale used for residuals. For values near an endpoint,
+`pencil = (A*Q, Q'*B*Q, V, rows)` supplies the products, reduced eigenvectors
+and estimated row norms for a local Rayleigh quotient check.
 
 Returns the number of eigenvalues inside the interval.
 """
@@ -237,7 +388,7 @@ function _feast_reorder_by_interval!(lambda::AbstractVector{Tλ},
                                      perm::AbstractVector{Int},
                                      lambda_tmp::AbstractVector{Tλ},
                                      vector_tmp::AbstractMatrix{Tv},
-                                     Emin, Emax, M0::Int) where {Tλ,Tv}
+                                     Emin, Emax, M0::Int; scale=nothing, pencil=nothing) where {Tλ,Tv}
     @boundscheck begin
         length(lambda) >= M0 || throw(BoundsError(lambda, M0))
         length(perm) >= M0 || throw(BoundsError(perm, M0))
@@ -247,10 +398,23 @@ function _feast_reorder_by_interval!(lambda::AbstractVector{Tλ},
         size(vector_tmp, 2) >= M0 || throw(BoundsError(vector_tmp, (1, M0)))
     end
 
+    below, above = _feast_endpoint_slack(Emin, Emax, scale)
+    if pencil !== nothing && 1 < M0 < size(vectors, 1)
+        # Include neighbors within twice the maximum endpoint slack.
+        radius = (Emax/2 - Emin/2) / 32
+        _feast_refine_endpoint_cluster!(lambda, vectors, pencil, perm, M0, Emin, below, radius)
+        _feast_refine_endpoint_cluster!(lambda, vectors, pencil, perm, M0, Emax, above, radius)
+    end
+    lo, hi = Emin - below, Emax + above
     ninside = 0
     # First pass stores in-interval eigenpairs at the front of `perm`.
     @inbounds for i in 1:M0
         value = lambda[i]
+        if pencil !== nothing && (lo <= value <= Emin + below || Emax - above <= value <= hi)
+            endpoint = value <= Emin + below ? Emin : Emax
+            value = _feast_endpoint_quotient(pencil, view(vectors, :, i), i, value, endpoint)
+            lambda[i] = value
+        end
         if Emin <= value <= Emax
             ninside += 1
             perm[ninside] = i
@@ -261,7 +425,7 @@ function _feast_reorder_by_interval!(lambda::AbstractVector{Tλ},
     # Second pass appends the out-of-interval eigenpairs, preserving input order.
     @inbounds for i in 1:M0
         value = lambda[i]
-        if !(Emin <= value <= Emax)
+        if !(Emin <= value <= Emax)   # an included value now lies in here
             next_index += 1
             perm[next_index] = i
         end
@@ -400,9 +564,11 @@ function feast_get_custom_contour(::Type{T}, fpm::Vector{Int}) where T<:Real
         elseif contour isa FeastContour{T}
             return contour
         else
+            e = contour.ellipse
             return FeastContour{T}(Complex{T}.(contour.Zne),
                                    Complex{T}.(contour.Wne),
-                                   contour.vertices === nothing ? nothing : Complex{T}.(contour.vertices))
+                                   contour.vertices === nothing ? nothing : Complex{T}.(contour.vertices),
+                                   e === nothing ? nothing : _FeastEllipse{T}(e.center, e.a, e.b, e.rotation))
         end
     end
 end
@@ -463,12 +629,23 @@ function _feast_inside_polygon(z::Complex{T}, nodes::AbstractVector{Complex{T}})
     return inside
 end
 
-function _feast_inside_custom_contour(z::Complex{T}, contour::FeastContour{T}) where T<:Real
-    vertices = contour.vertices === nothing ? contour.Zne : contour.vertices
+_feast_membership_boundary(contour::FeastContour) = something(contour.ellipse, contour.vertices, contour.Zne)
+
+function _feast_inside_boundary(z::Complex{T}, e::_FeastEllipse{T}) where T
+    R = promote_type(T, Float32)
+    w = Complex{R}(z) - Complex{R}(e.center)
+    iszero(e.rotation) || (w *= cis(-R(e.rotation)))
+    return hypot(real(w) / e.a, imag(w) / e.b) <= one(R)
+end
+
+function _feast_inside_boundary(z::Complex, vertices::AbstractVector)
     length(vertices) >= 3 || throw(ArgumentError(
         "A custom contour for a non-Hermitian problem must have at least 3 points to enclose a region"))
     return _feast_inside_polygon(z, vertices)
 end
+
+_feast_inside_custom_contour(z::Complex, contour::FeastContour) =
+    _feast_inside_boundary(z, _feast_membership_boundary(contour))
 
 function _feast_inside_general_region(z::Number, center::Complex{T}, radius::T,
                                       fpm::Vector{Int}) where T<:Real
@@ -637,73 +814,43 @@ end
 # Legacy alias for backward compatibility
 const feast_bary_coef = feast_cauchy_weights
 
-function feast_info_symmetric(fpm::Vector{Int}, N::Int, M0::Int, M::Int,
-                             Emin::T, Emax::T, loop::Int, epsout::T,
-                             info::Int) where T<:Real
-    # Print FeastKit information for symmetric/Hermitian problems
-    
-    if fpm[1] == 0  # No output
-        return
-    end
-    
-    println("FeastKit Eigenvalue Solver - Symmetric/Hermitian")
-    println("="^50)
-    println("Matrix size (N): ", N)
-    println("Search subspace size (M0): ", M0)
-    println("Eigenvalues found (M): ", M)
-    println("Search interval: [", Emin, ", ", Emax, "]")
-    println("Integration points: ", fpm[2])
-    println("Refinement loops: ", loop)
-    println("Final residual: ", epsout)
-    println("Exit code (info): ", info)
-    
-    if info == 0
-        println("FeastKit converged successfully")
-    elseif info == 1
-        println("Warning: Invalid matrix size")
-    elseif info == 2
-        println("Warning: Invalid subspace size")
-    elseif info == 3
-        println("Warning: Invalid search interval")
-    elseif info == 5
-        println("Warning: FeastKit did not converge")
+# Report a finished solve as fpm[1] asks, and hand the result back. As in Fortran
+# FEAST, 1 prints on the screen and -k appends to the file feastk.log. `region`
+# is the interval (Emin, Emax) or the center and radius of a contour.
+function _feast_report(result, fpm::Vector{Int}, N::Integer, M0, region...)
+    level = fpm[1]
+    (level == 0 || level == FEAST_UNINITIALIZED) && return result
+    text = sprint(_feast_print_report, result, fpm, N, M0, region...)
+    if level > 0
+        print(text)
     else
-        println("Warning: FeastKit terminated with error code: ", info)
+        file = "feast$(-level).log"
+        try
+            open(io -> print(io, text), file, "a")
+        catch err
+            # The solve is done; an unwritable log must not cost its result.
+            _feast_is_interrupt(err) && rethrow()
+            @warn "Could not write the FEAST summary to $file" exception=err
+        end
     end
-    
-    println("="^50)
+    return result
 end
 
-function feast_info_general(fpm::Vector{Int}, N::Int, M0::Int, M::Int,
-                           Emid::Complex{T}, r::T, loop::Int, epsout::T,
-                           info::Int) where T<:Real
-    # Print FeastKit information for general problems
+_feast_region_text(Emin::Real, Emax::Real) = "[$Emin, $Emax]"
+_feast_region_text(Emid::Number, r::Real) = "center $Emid, radius $r"
 
-    if fpm[1] == 0  # No output
-        return
-    end
-
-    println("FeastKit Eigenvalue Solver - General")
-    println("="^50)
-    println("Matrix size (N): ", N)
-    println("Search subspace size (M0): ", M0)
-    println("Eigenvalues found (M): ", M)
-    println("Search contour center: ", Emid)
-    println("Search contour radius: ", r)
-    println("Integration points: ", fpm[8], " (full contour)")  # fpm[8] for general problems
-    println("Ellipse ratio (a/b): ", fpm[18] / 100.0)
-    println("Rotation angle: ", fpm[19], " degrees")
-    println("Refinement loops: ", loop)
-    println("Final residual: ", epsout)
-    println("Exit code (info): ", info)
-
-    if info == 0
-        println("FeastKit converged successfully")
-    else
-        println("Warning: FeastKit terminated with error code: ", info)
-    end
-
-    println("="^50)
+function _feast_print_report(io::IO, result, fpm, N, M0, region...)
+    custom = fpm[29] > 0
+    points = custom || first(region) isa Real ? fpm[2] : fpm[8]
+    println(io, "FeastKit solve summary")
+    println(io, "  matrix size (N):    ", N)
+    println(io, "  subspace size (M0): ", M0)
+    println(io, "  search region:      ", _feast_region_text(region...))
+    println(io, "  contour points:     ", points, custom ? " (custom contour)" : "")
+    println(io, "  eigenvalues found:  ", result.M)
+    println(io, "  largest residual:   ", result.epsout)
+    println(io, "  refinement loops:   ", result.loop)
+    println(io, "  status:             ", result.message, " (info=", result.info, ")")
 end
 
 # Additional helper functions for contour generation and validation

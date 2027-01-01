@@ -4,6 +4,65 @@
 using Distributed
 using LinearAlgebra
 
+# Keep only the pencil and shifts when fpm[10] == 0. Each projection task
+# consumes one factor at a time, and a new sweep recomputes every factor.
+struct _PFeastUncachedFactors{TA,TB,TZ} <: AbstractVector{Any}
+    A::TA
+    B::TB
+    nodes::TZ
+end
+Base.size(f::_PFeastUncachedFactors) = size(f.nodes)
+Base.getindex(f::_PFeastUncachedFactors, i::Int) =
+    lu(f.nodes[i] * (f.B === nothing ? I : f.B) - f.A)
+Base.getindex(f::_PFeastUncachedFactors{<:Matrix,<:Matrix}, i::Int) =
+    lu!(f.nodes[i] .* f.B .- f.A)
+Base.getindex(f::_PFeastUncachedFactors{<:Matrix,Nothing}, i::Int) =
+    lu!(_feast_shifted_complex(f.A, nothing, f.nodes[i]))
+Base.getindex(f::_PFeastUncachedFactors{<:SparseMatrixCSC,Nothing}, i::Int) =
+    lu(_feast_shifted_complex(f.A, nothing, f.nodes[i]))
+
+function _pfeast_prepare_factors(A, B, nodes, use_threads, distributed, store)
+    distributed && return _pfeast_factorize_contour_distributed(A, B, nodes; store)
+    store || return _PFeastUncachedFactors(A, B, nodes)
+    return _pfeast_factorize_contour(A, B, nodes, use_threads)
+end
+
+function _pfeast_project_chunk!(dest, factors, rhs, weights, scratch, scale, points)
+    for e in points
+        ldiv!(scratch, factors[e], rhs)
+        @. dest += (scale * weights[e]) * scratch
+    end
+    return dest
+end
+
+# The threaded, worker and MPI paths all solve independent shifts of one
+# read-only RHS. UMFPACK promotes single precision, so convert once per sweep
+# and pass separate input and output blocks to its three-argument ldiv!.
+function _pfeast_local_projection!(dest, factors, rhs, weights, scratch, scale, threaded)
+    isempty(factors) && return dest
+    src = eltype(rhs) === eltype(scratch) ? rhs : eltype(scratch).(rhs)
+    points = eachindex(factors)
+    if !threaded || Threads.nthreads() == 1 || length(points) == 1
+        return _pfeast_project_chunk!(dest, factors, src, weights, scratch, scale, points)
+    end
+
+    # Each chunk owns its buffers regardless of task migration. The first
+    # chunk can use the caller's pair directly. Merge the rest in order.
+    chunks = collect(Iterators.partition(points, cld(length(points), Threads.nthreads())))
+    partials = [zeros(eltype(dest), size(dest)) for _ in 2:length(chunks)]
+    _with_single_blas_thread() do
+        Threads.@threads for i in eachindex(chunks)
+            local acc = i == 1 ? dest : partials[i-1]
+            local work = i == 1 ? scratch : similar(scratch)
+            _pfeast_project_chunk!(acc, factors, src, weights, work, scale, chunks[i])
+        end
+    end
+    for acc in partials
+        dest .+= acc
+    end
+    return dest
+end
+
 function _pfeast_dense_shifted_system!(dest::AbstractMatrix{Complex{T}},
                                        z::Complex{T},
                                        A::AbstractMatrix{T},

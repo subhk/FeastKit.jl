@@ -52,7 +52,7 @@ function feast(A_op::MatrixFreeOperator{T}, B_op::MatrixFreeOperator{T},
                                solver=solver, solver_opts=solver_opts, initial_subspace=initial_subspace, matrix_free=true)
 
     # Only built-in solvers with an implicit tolerance follow outer accuracy.
-    inner_tolerance = !(solver isa Function) && !haskey(solver_opts, :rtol) ? Ref(1e-3) : nothing
+    inner_tolerance = !(solver isa Function) && !haskey(solver_opts, :rtol) ? Ref(_FEAST_INNER_TOL) : nothing
 
     # Create linear solver if needed
     linear_solver = if isa(solver, Function)
@@ -81,6 +81,13 @@ function feast(A_op::MatrixFreeOperator{T}, interval::Tuple{T,T}; kwargs...) whe
     return feast(A_op, B_op, interval; kwargs...)
 end
 
+# Endpoints need not have the operator's element type: `feast(A_op, (0, 1))`.
+feast(A_op::MatrixFreeOperator{T}, interval::Tuple{Real,Real}; kwargs...) where T<:Real =
+    feast(A_op, (T(interval[1]), T(interval[2])); kwargs...)
+feast(A_op::MatrixFreeOperator{T}, B_op::MatrixFreeOperator{T},
+      interval::Tuple{Real,Real}; kwargs...) where T<:Real =
+    feast(A_op, B_op, (T(interval[1]), T(interval[2])); kwargs...)
+
 """
     feast_general(A_op, B_op, center, radius; kwargs...)
 
@@ -108,7 +115,7 @@ function feast_general(A_op::MatrixFreeOperator{Complex{T}},
                                solver=solver, solver_opts=solver_opts, initial_subspace=initial_subspace, matrix_free=true, general=true)
 
     # Only built-in solvers with an implicit tolerance follow outer accuracy.
-    inner_tolerance = !(solver isa Function) && !haskey(solver_opts, :rtol) ? Ref(1e-3) : nothing
+    inner_tolerance = !(solver isa Function) && !haskey(solver_opts, :rtol) ? Ref(_FEAST_INNER_TOL) : nothing
 
     # Create linear solver
     linear_solver = if isa(solver, Function)
@@ -146,7 +153,8 @@ Real symmetric FEAST from two callbacks, `A_mul!(y, x)` (`y = A*x`) and
 `B_mul!(y, x)` (`y = B*x`), with the shifted systems solved by GMRES (load
 Krylov.jl first). Each shifted solve is warm-started from its trial vector, so
 GMRES only solves for a correction and its default relative tolerance of `1e-3`
-does not limit the outer accuracy; pass `gmres_rtol` to change it. For preconditioning or a direct
+(tighter in the first sweep) does not limit the outer accuracy; pass `gmres_rtol`
+to change it. For preconditioning or a direct
 shifted solve, wrap the callbacks in [`LinearOperator`](@ref) and call
 [`feast`](@ref) with `solver=`.
 """
@@ -159,12 +167,6 @@ function feast_matvec(A_mul!::Function, B_mul!::Function, N::Int,
     # B_mul!(y, x) computes y = B*x
 
     Emin, Emax = interval
-
-    # Initialize Feast parameters if not provided
-    if fpm === nothing
-        fpm = zeros(Int, 64)
-        feastinit!(fpm)
-    end
 
     # gmres_rtol, gmres_atol, gmres_restart and gmres_maxiter tune the inner solves.
     return feast_sparse_matvec!(A_mul!, B_mul!, N, Emin, Emax, M0, _ensure_feast_parameters(fpm);

@@ -173,10 +173,13 @@ println("Nodes: ", length(contour.Zne))
 **Advantages**:
 - Rational-filter construction for symmetric interval problems
 - Precomputed nodes for supported counts
-- May help distinguish eigenvalues near interval endpoints
+- With 4 or more nodes, the filter falls off within 0.2% of the interval's
+  half-width, which helps to separate eigenvalues near its endpoints
 
 **Disadvantages**:
-- More complex implementation
+- Such a steep filter damps little with only a few nodes. The rules with 1 to 3
+  nodes fall off over twice the half-width instead, so a solve can take fewer
+  refinement loops with 3 nodes than with 4 or 5
 - Problem-specific optimization
 
 ---
@@ -210,7 +213,8 @@ result.lambda
 For a generalized problem, use `feast(A, B, interval; ...)` inside the same
 block. The helper restores the previous contour settings when the block exits,
 including on exceptions. It is module-qualified because it is not exported.
-Use a separate `fpm` vector for each concurrent solve.
+Registering a contour writes to `fpm`, so concurrent `with_custom_contour` blocks
+need separate vectors.
 
 !!! important "Half-contour versus full contour"
     `feast(A, interval)` solves real symmetric or complex Hermitian problems on a real

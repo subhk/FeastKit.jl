@@ -33,7 +33,7 @@ function feast_sbgv!(A::Matrix{T}, B::Matrix{T}, kla::Int, klb::Int,
     N = size(A, 2)  # For banded storage, second dimension is the matrix size
 
     # Apply defaults FIRST before using any fpm values
-    feastdefault!(fpm)
+    fpm = _feast_initial_parameters(fpm, nothing)
     fpm[42] == 1 && throw(ArgumentError("mixed_precision requires the serial dense solver"))
 
     # Check inputs
@@ -55,7 +55,7 @@ function feast_sbgv!(A::Matrix{T}, B::Matrix{T}, kla::Int, klb::Int,
     solver_is_iterative && !FEAST_KRYLOV_AVAILABLE[] &&
         throw(ArgumentError("Krylov.jl is required for iterative banded FEAST solves. Run `using Krylov` to load the FeastKitKrylovExt extension."))
     tol_value = solver_tol == 0.0 ? T(10.0^(-fpm[3])) : T(solver_tol)
-    krylov_workspace = solver_choice === :gmres ? _feast_krylov_workspace(N, T, solver_restart) : nothing
+    krylov_workspace = solver_choice === :gmres ? _feast_krylov_workspace(N, T, solver_restart, solver_tol == 0) : nothing
 
     # Initialize workspace
     workspace = FeastWorkspaceReal{T}(N, M0)
@@ -106,10 +106,7 @@ function feast_sbgv!(A::Matrix{T}, B::Matrix{T}, kla::Int, klb::Int,
     # Persistent RCI state (must be reused across calls in the loop)
     srci_state = FeastSRCIState{T}()
 
-    # Bound on the jobs one solve can legitimately request: per refinement loop
-    # the kernel issues ne factorize/solve pairs plus four multiplies. The guard
-    # only exists so a malformed state machine cannot spin forever.
-    max_rci_iterations = max(fpm[2], 1) * 4 * (fpm[4] + 2) + 64
+    max_rci_iterations = 1
     rci_iterations = 0
     completed = false
 
@@ -126,6 +123,7 @@ function feast_sbgv!(A::Matrix{T}, B::Matrix{T}, kla::Int, klb::Int,
                     workspace.Aq, workspace.Sq, fpm, epsout, loop,
                     Emin, Emax, M0, workspace.lambda, workspace.q,
                     mode, workspace.res, info; state=srci_state)
+        rci_iterations == 1 && (max_rci_iterations = _feast_rci_job_budget(srci_state.ne, fpm[4]))
 
         if ijob[] == Int(Feast_RCI_FACTORIZE)
             factorized = false
@@ -187,7 +185,7 @@ function feast_sbgv!(A::Matrix{T}, B::Matrix{T}, kla::Int, klb::Int,
             else
                 success = _solve_banded_shifted!(view(workspace.workc, :, 1:M0), rhs_block,
                                                  shifted_mul!, solver_choice,
-                                                 _feast_inner_tol(solver_tol == 0.0, tol_value, epsout[], loop[]), solver_maxiter,
+                                                 _feast_inner_tol(solver_tol == 0, tol_value, _feast_new_probes(srci_state), N), solver_maxiter,
                                                  solver_restart; workspace=krylov_workspace,
                                                  trial=view(workspace.work, :, 1:M0))
                 if !success
@@ -227,7 +225,8 @@ function feast_sbgv!(A::Matrix{T}, B::Matrix{T}, kla::Int, klb::Int,
     q = workspace.q[:, 1:M]
     res = workspace.res[1:M]
 
-    return FeastResult{T, T}(lambda, q, M, res, info[], epsout[], loop[])
+    result = FeastResult{T, T}(lambda, q, M, res, info[], epsout[], loop[])
+    return _feast_report(result, fpm, N, M0, Emin, Emax)
 end
 
 function feast_sbgvx!(A::Matrix{T}, B::Matrix{T}, kla::Int, klb::Int,
@@ -365,11 +364,11 @@ function _solve_banded_shifted!(dest::AbstractMatrix{Complex{T}},
                                 apply_shift!::F,
                                 solver::Symbol, tol::T,
                                 maxiter::Int, restart::Int; workspace=nothing,
-                                trial=nothing) where {T<:Real,F}
+                                trial=nothing, coupled::Int=0) where {T<:Real,F}
     # Share dense shifted-solve logic so direct/iterative stopping behavior stays
     # consistent between dense and banded FEAST paths.
     return solve_dense_shifted!(dest, rhs, apply_shift!, solver, tol, maxiter, restart;
-                                workspace=workspace, trial=trial)
+                                workspace=workspace, trial=trial, coupled=coupled)
 end
 
 function feast_hbev!(A::Matrix{Complex{T}}, ka::Int,
@@ -638,7 +637,7 @@ function _feast_banded_complex_hermitian(A::Matrix{Complex{T}},
     solver_is_iterative && !FEAST_KRYLOV_AVAILABLE[] &&
         throw(ArgumentError("Krylov.jl is required for iterative banded FEAST solves. Run `using Krylov` to load the FeastKitKrylovExt extension."))
     tol_value = solver_tol == 0.0 ? T(10.0^(-fpm[3])) : T(solver_tol)
-    krylov_workspace = solver_choice === :gmres ? _feast_krylov_workspace(N, T, solver_restart) : nothing
+    krylov_workspace = solver_choice === :gmres ? _feast_krylov_workspace(N, T, solver_restart, solver_tol == 0) : nothing
 
     B_is_identity = B === nothing
     Q_basis = zeros(Complex{T}, N, M0)
@@ -683,10 +682,11 @@ function _feast_banded_complex_hermitian(A::Matrix{Complex{T}},
     contour = _feast_complete_hermitian_contour(contour)
     Zne = contour.Zne
     Wne = contour.Wne
+    rows = T[]
     res_scale = _feast_residual_floor(
         _feast_banded_spectral_scale(Q_basis,
             (y, x) -> banded_hermitian_matvec!(y, A, ka, x),
-            (y, x) -> B_is_identity ? copyto!(y, x) : banded_hermitian_matvec!(y, B, kb, x)),
+            (y, x) -> B_is_identity ? copyto!(y, x) : banded_hermitian_matvec!(y, B, kb, x); rows),
         _feast_residual_scale(Emin, Emax))
     keep = Vector{Bool}(undef, M0)
     store_factors = fpm[10] == 1
@@ -705,7 +705,6 @@ function _feast_banded_complex_hermitian(A::Matrix{Complex{T}},
 
     maxloop = fpm[4]
     eps_tol = feast_tolerance(fpm, T)
-    convergence_tol, _ = _feast_contour_residual_limits(eps_tol, res_scale, (Emin, Emax))
     epsout_val = T(Inf)
     info_code = Int(Feast_SUCCESS)
     loop_count = 0
@@ -753,6 +752,7 @@ function _feast_banded_complex_hermitian(A::Matrix{Complex{T}},
                     _feast_band_ldiv!(kl, ku, N, shifted_factor, banded_ipiv_cache[slot],
                                       solutions_block)
                 catch err
+                    _feast_is_interrupt(err) && rethrow()
                     info_code = Int(Feast_ERROR_LAPACK)
                     @warn "Hermitian banded direct solve failed for shift $z" exception=err
                     solve_failed = true
@@ -762,7 +762,7 @@ function _feast_banded_complex_hermitian(A::Matrix{Complex{T}},
                 current_shift[] = z
                 success = _solve_banded_shifted!(solutions_block, rhs_block,
                                                  shifted_mul!, solver_choice,
-                                                 _feast_inner_tol(solver_tol == 0.0, tol_value, epsout_val, loop_idx), solver_maxiter,
+                                                 _feast_inner_tol(solver_tol == 0, tol_value, loop_idx == 0 ? active_dim : 0, N), solver_maxiter,
                                                  solver_restart; workspace=krylov_workspace,
                                                  trial=basis_block)
                 if !success
@@ -784,7 +784,8 @@ function _feast_banded_complex_hermitian(A::Matrix{Complex{T}},
         if loop_idx >= _FEAST_SPURIOUS_MIN_LOOPS
             kept = _feast_screen_spurious!(keep, Q_proj, Q_basis, res_vec, M_found, eps_tol,
                                            lambda_vec, Zne, Wne; offset=offset, residual_scale=res_scale,
-                                           interval=(Emin, Emax))
+                                           interval=(Emin, Emax), active=active_dim, sweeps=loop_idx + 1,
+                                           probes=M0)
             if kept !== nothing
                 # The solves overwrote `solutions`; the pairs live in Q_basis.
                 copyto!(view(solutions, :, 1:M_found), view(Q_basis, :, 1:M_found))
@@ -798,8 +799,7 @@ function _feast_banded_complex_hermitian(A::Matrix{Complex{T}},
         end
 
         try
-            rank = _feast_qr_compress!(solutions_tmp, Q_proj, active_dim;
-                                       rank_tol=sqrt(eps(T)))
+            rank = _feast_projection_basis!(solutions_tmp, Q_proj, active_dim)
             if rank == 0
                 info_code = Int(Feast_ERROR_NO_CONVERGENCE)
                 break
@@ -857,14 +857,18 @@ function _feast_banded_complex_hermitian(A::Matrix{Complex{T}},
 
             M = _feast_reorder_by_interval!(lambda_vec, solutions, perm,
                                              lambda_tmp, solutions_tmp,
-                                             Emin, Emax, rank)
+                                             Emin, Emax, rank; scale=res_scale,
+                                             pencil=(aq_work, Aq_rank, v_red, rows))
             if M == 0
                 # No Ritz value in the interval. It is empty only once the
                 # subspace has settled outside it; until then, filter again
                 # (see _feast_region_looks_empty).
                 empty, empty_dist = _feast_region_looks_empty(
                     view(lambda_vec, 1:rank), (Emin + Emax) / 2, (Emax - Emin) / 2,
-                    Zne, Wne, false, empty_dist; offset=offset)
+                    Zne, Wne, false, empty_dist; offset=offset,
+                    filtered_ratio=_feast_max_filter_gain(Q_proj, Q_basis, active_dim),
+                    complete_subspace=rank == N, trial=Q_basis, filtered=Q_proj,
+                    scale=res_scale, sweeps=loop_idx + 1, probes=M0, room=rank < M0)
                 M_found = 0
                 epsout_val = zero(T)
                 if empty || loop_idx == maxloop
@@ -887,20 +891,21 @@ function _feast_banded_complex_hermitian(A::Matrix{Complex{T}},
             for j in 1:M
                 q_col = view(solutions, :, j)
                 banded_hermitian_matvec!(residual_vec, A, ka, q_col)
-                if B_is_identity
-                    @. residual_vec = residual_vec - lambda_vec[j] * q_col
-                else
-                    banded_hermitian_matvec!(Bq_vec, B, kb, q_col)
-                    @. residual_vec = residual_vec - lambda_vec[j] * Bq_vec
-                end
-                res_val = _feast_scaled_residual(residual_vec, B_is_identity ? q_col : Bq_vec, lambda_vec[j], res_scale)
+                B_is_identity || banded_hermitian_matvec!(Bq_vec, B, kb, q_col)
+                Bq = B_is_identity ? q_col : Bq_vec
+                lambda_vec[j] = _feast_interval_quotient(lambda_vec[j], q_col, residual_vec, Bq,
+                                                         (Emin, Emax), res_scale)
+                @. residual_vec = residual_vec - lambda_vec[j] * Bq
+                res_val = _feast_scaled_residual(residual_vec, Bq, lambda_vec[j], res_scale)
                 res_vec[j] = res_val
                 max_res = max(max_res, res_val)
             end
 
             epsout_val = max_res
             M_found = M
-            if epsout_val <= convergence_tol
+            if _feast_interval_converged(res_vec, lambda_vec, M, rank, N, eps_tol, res_scale,
+                                         (Emin, Emax), Zne, Wne, false, Q_basis, Q_proj;
+                                         offset, M0, sweeps=loop_idx + 1, probes=M0, vectors=solutions, rows)
                 info_code = _feast_exit_info(true, M, M0, N)
                 break
             end
@@ -913,6 +918,7 @@ function _feast_banded_complex_hermitian(A::Matrix{Complex{T}},
             active_dim = rank
             Q_basis[:, 1:active_dim] .= solutions[:, 1:active_dim]
         catch err
+            _feast_is_interrupt(err) && rethrow()
             info_code = Int(Feast_ERROR_LAPACK)
             @warn "Reduced Hermitian banded eigenproblem failed" exception=err
             break
@@ -923,8 +929,9 @@ function _feast_banded_complex_hermitian(A::Matrix{Complex{T}},
     q = solutions[:, 1:M_found]
     res = res_vec[1:M_found]
 
-    return FeastResult{T, Complex{T}}(lambda, q, M_found, res,
-                                      info_code, epsout_val, loop_count)
+    result = FeastResult{T, Complex{T}}(lambda, q, M_found, res,
+                                        info_code, epsout_val, loop_count)
+    return _feast_report(result, fpm, N, M0, Emin, Emax)
 end
 
 """
@@ -964,7 +971,7 @@ required for complex-symmetric pencils.
     solver_is_iterative && !FEAST_KRYLOV_AVAILABLE[] &&
         throw(ArgumentError("Krylov.jl is required for iterative banded FEAST solves. Run `using Krylov` to load the FeastKitKrylovExt extension."))
     tol_value = solver_tol == 0.0 ? T(10.0^(-fpm[3])) : T(solver_tol)
-    krylov_workspace = solver_choice === :gmres ? _feast_krylov_workspace(N, T, solver_restart) : nothing
+    krylov_workspace = solver_choice === :gmres ? _feast_krylov_workspace(N, T, solver_restart, solver_tol == 0) : nothing
 
     B_is_identity = B === nothing
     Q_basis = zeros(Complex{T}, N, M0)
@@ -980,11 +987,10 @@ required for complex-symmetric pencils.
     lambda_tmp = similar(lambda_vec)
     perm = Vector{Int}(undef, M0)
     solutions_tmp = similar(shifted_solutions)
-    # A nearly dependent in-region block is swept through an orthonormal basis
-    # (see `_feast_orthonormal_ritz_block!`); these hold its Ritz vectors.
+    # Nearly dependent Ritz vectors inside are swept through an orthonormal basis of
+    # their span (`_feast_sweep_block!`). Then this holds the Ritz vectors.
     ritz_vectors = similar(Q_basis)
-    ritz_R = Matrix{Complex{T}}(undef, M0, M0)
-    orth_k = 0
+    swept_block = false
     res_vec = zeros(T, M0)
     residual_vec = Vector{Complex{T}}(undef, N)
     Bq_vec = Vector{Complex{T}}(undef, N)
@@ -1017,6 +1023,8 @@ required for complex-symmetric pencils.
             (y, x) -> B_is_identity ? copyto!(y, x) :
                       banded_complex_symmetric_matvec!(y, B, kb, x)),
         _feast_residual_scale(Zne))
+    search = _FeastSearch(Zne, Wne, _feast_region_boundary(T, Emid, r, fpm))
+    _feast_start_search!(search, Q_basis)
     keep = Vector{Bool}(undef, M0)
     empty_region = false
     store_factors = fpm[10] == 1
@@ -1040,8 +1048,8 @@ required for complex-symmetric pencils.
     info_code = Int(Feast_SUCCESS)
     M_found = 0
     active_dim = M0
+    known = 0   # leading trial vectors that have a Ritz value
 
-    empty_dist = -one(T)
     for loop_idx in 0:maxloop
         loop_count = loop_idx
         fill!(Q_proj, zero(Complex{T}))
@@ -1080,6 +1088,7 @@ required for complex-symmetric pencils.
                     _feast_band_ldiv!(kl, ku, N, shifted_factor, banded_ipiv_cache[slot],
                                       shifted_block)
                 catch err
+                    _feast_is_interrupt(err) && rethrow()
                     info_code = Int(Feast_ERROR_LAPACK)
                     @warn "Complex-symmetric banded direct solve failed for shift $z" exception=err
                     solve_failed = true
@@ -1089,9 +1098,9 @@ required for complex-symmetric pencils.
                 current_shift[] = z
                 success = _solve_banded_shifted!(shifted_block, rhs_block,
                                                  shifted_mul!, solver_choice,
-                                                 _feast_inner_tol(solver_tol == 0.0, tol_value, epsout_val, loop_idx), solver_maxiter,
+                                                 _feast_inner_tol(solver_tol == 0, tol_value, active_dim - known, N), solver_maxiter,
                                                  solver_restart; workspace=krylov_workspace,
-                                                 trial=basis_block)
+                                                 trial=basis_block, coupled=length(search.parts))
                 if !success
                     info_code = Int(Feast_ERROR_NO_CONVERGENCE)
                     solve_failed = true
@@ -1103,36 +1112,28 @@ required for complex-symmetric pencils.
         end
         solve_failed && break
 
-        # The sweep has filtered the previous loop's Ritz vectors (Xr; Q_basis
-        # unless a dependent block was orthonormalized); their filter response
-        # separates genuine pairs from spurious ones.
-        Yr, Xr = _feast_ritz_images(Q_proj, Q_basis, ritz_vectors, ritz_R, orth_k,
-                                    active_dim, solutions_tmp)
-        filtered_ratio = norm(Yr) / norm(Xr)
-        orth_k = 0
-        if loop_idx >= _FEAST_SPURIOUS_MIN_LOOPS
-            # Complex-symmetric Rayleigh-Ritz is oblique, so also count the
-            # in-region directions of the whole subspace.
-            kept = _feast_screen_spurious!(keep, Yr, Xr, res_vec,
-                                           M_found, eps_tol, lambda_vec, Zne, Wne;
-                                           filter_rank=true, residual_scale=res_scale,
-                                           boundary=_feast_region_boundary(T, Emid, r, fpm))
-            if kept !== nothing
-                # The solves overwrote shifted_solutions; the pairs live in Xr.
-                copyto!(view(shifted_solutions, :, 1:M_found), view(Xr, :, 1:M_found))
-                M_found = _feast_compact_pairs!(lambda_vec, shifted_solutions, res_vec,
-                                                keep, M_found)
-                epsout_val = M_found > 0 ? maximum(view(res_vec, 1:M_found)) : zero(T)
-                info_code = M_found == 0 ? Int(Feast_SUCCESS) :
-                            _feast_exit_info(true, M_found, M0, N)
-                empty_region = M_found == 0
-                break
-            end
+        # The search can end with the pairs that had converged before this sweep;
+        # any other pair is a spurious mixture of eigenvectors from outside.
+        _feast_mark_converged!(keep, res_vec, lambda_vec, M_found, eps_tol, res_scale, search, N)
+        complete = _feast_follow_probes!(search, view(Q_proj, :, 1:active_dim),
+                                         view(Q_basis, :, 1:active_dim), view(lambda_vec, 1:known),
+                                         view(res_vec, 1:M_found), keep, res_scale)
+        ritz_basis = swept_block ? ritz_vectors : Q_basis
+        swept_block = false
+        if complete
+            # The solves overwrote the Ritz vectors in shifted_solutions.
+            copyto!(view(shifted_solutions, :, 1:M_found), view(ritz_basis, :, 1:M_found))
+            M_found = _feast_compact_pairs!(lambda_vec, shifted_solutions, res_vec,
+                                            keep, M_found)
+            epsout_val = M_found > 0 ? maximum(view(res_vec, 1:M_found)) : zero(T)
+            info_code = _feast_exit_info(true, M_found, M0, N)
+            empty_region = M_found == 0
+            break
         end
 
         try
-            rank = _feast_qr_compress!(solutions_tmp, Q_proj, active_dim;
-                                       rank_tol=sqrt(eps(T)))
+            rank = _feast_projection_basis!(solutions_tmp, Q_proj, active_dim;
+                                            response=search.floor)
             if rank == 0
                 info_code = Int(Feast_ERROR_NO_CONVERGENCE)
                 break
@@ -1160,6 +1161,9 @@ required for complex-symmetric pencils.
             F = eigen(Ared_rank, Bred_rank)
             lambda_red = F.values
             v_red = F.vectors
+            block = _feast_ritz_block(search, q_rank, aq_work, bq_work, Ared_rank, Bred_rank,
+                                      lambda_red, v_red,
+                                      λ -> _feast_inside_general_region(λ, Emid, r, fpm))
 
             for idx in 1:rank
                 mul!(view(shifted_solutions, :, idx), q_rank, view(v_red, :, idx))
@@ -1169,36 +1173,6 @@ required for complex-symmetric pencils.
             M = _feast_reorder_by_gcontour!(lambda_vec, shifted_solutions, perm,
                                             lambda_tmp, solutions_tmp,
                                             Emid, r, fpm, rank)
-            if M == 0
-                # No Ritz value inside the contour. It encloses nothing only
-                # once the subspace has settled outside it; until then, filter
-                # again (see _feast_region_looks_empty).
-                center, radius = _feast_contour_extent(Zne)
-                nearest_residual(i) = _feast_pair_residual(
-                    (y, x) -> banded_complex_symmetric_matvec!(y, A, ka, x),
-                    (y, x) -> B_is_identity ? copyto!(y, x) :
-                              banded_complex_symmetric_matvec!(y, B, kb, x),
-                    view(shifted_solutions, :, i), lambda_vec[i], res_scale)
-                empty, empty_dist = _feast_region_looks_empty(
-                    view(lambda_vec, 1:rank), center, radius, Zne, Wne, false, empty_dist;
-                    real_spectrum=false, nearest_residual=nearest_residual,
-                    tol=feast_tolerance(fpm, T),
-                    boundary=_feast_region_boundary(T, Emid, r, fpm),
-                    filtered_ratio=loop_idx >= 1 ? filtered_ratio : nothing)
-                M_found = 0
-                epsout_val = zero(T)
-                if empty || loop_idx == maxloop
-                    info_code = Int(Feast_SUCCESS)
-                    empty_region = empty
-                    break
-                end
-                active_dim = rank
-                copyto!(view(Q_basis, :, 1:active_dim),
-                        view(shifted_solutions, :, 1:active_dim))
-                continue
-            end
-            empty_dist = -one(T)
-
             for idx in 1:rank
                 vec = view(shifted_solutions, :, idx)
                 nrm = norm(vec)
@@ -1208,6 +1182,19 @@ required for complex-symmetric pencils.
                     fill!(vec, zero(Complex{T}))
                     vec[mod1(idx, N)] = one(Complex{T})
                 end
+            end
+
+            if M == 0
+                # No Ritz value inside the contour. It encloses nothing only if the
+                # search says so; until then, filter again.
+                M_found = 0
+                epsout_val = zero(T)
+                empty_region = rank == N || _feast_probes_explained(
+                    search, view(shifted_solutions, :, 1:0), lambda_vec, res_vec, res_scale)
+                (empty_region || loop_idx == maxloop) && break
+                _, known, active_dim = _feast_next_trial!(search, Q_basis, shifted_solutions,
+                                                          lambda_vec, res_vec, 0, rank)
+                continue
             end
 
             max_res = zero(T)
@@ -1227,19 +1214,18 @@ required for complex-symmetric pencils.
 
             epsout_val = max_res
             M_found = M
-            convergence_tol, _ = _feast_contour_residual_limits(eps_tol, res_scale, Zne)
-            converged = epsout_val <= convergence_tol
+            converged = _feast_general_converged(res_vec, lambda_vec, M, shifted_solutions, rank,
+                                                 M0, eps_tol, res_scale, search, block)
             if converged || loop_idx == maxloop
                 info_code = _feast_exit_info(converged, M, M0, N)
                 break
             end
 
-            active_dim = rank
-            copyto!(view(Q_basis, :, 1:active_dim),
-                    view(shifted_solutions, :, 1:active_dim))
-            orth_k = _feast_orthonormal_ritz_block!(Q_basis, ritz_vectors, ritz_R, M,
-                                                    active_dim)
+            M_found, known, active_dim = _feast_next_trial!(search, Q_basis, shifted_solutions,
+                                                            lambda_vec, res_vec, M, rank)
+            swept_block = _feast_sweep_block!(search, Q_basis, ritz_vectors, block, M_found, active_dim)
         catch err
+            _feast_is_interrupt(err) && rethrow()
             info_code = Int(Feast_ERROR_LAPACK)
             @warn "Reduced eigenvalue problem failed during banded complex-symmetric FEAST" exception=err
             break
@@ -1255,8 +1241,9 @@ required for complex-symmetric pencils.
     q = shifted_solutions[:, 1:M_found]
     res = res_vec[1:M_found]
 
-    return FeastGeneralResult{T}(lambda, q, M_found, res,
-                                 info_code, epsout_val, loop_count)
+    result = FeastGeneralResult{T}(lambda, q, M_found, res,
+                                   info_code, epsout_val, loop_count)
+    return _feast_report(result, fpm, N, M0, Emid, r)
 end
 
 """
@@ -1287,7 +1274,7 @@ to the dense GMRES path used by the existing dense general solver.
             "General band storage needs 2kb+1 = $(2kb + 1) rows for B, got $(size(B, 1)); use full_to_general_banded"))
     end
 
-    feastdefault!(fpm)
+    fpm = _feast_initial_parameters(fpm, nothing)
     fpm[42] == 1 && throw(ArgumentError("mixed_precision requires the serial dense solver"))
     check_feast_grci_input(N, M0, Emid, r, fpm)
 
@@ -1300,7 +1287,7 @@ to the dense GMRES path used by the existing dense general solver.
     solver_is_iterative && !FEAST_KRYLOV_AVAILABLE[] &&
         throw(ArgumentError("Krylov.jl is required for iterative banded FEAST solves. Run `using Krylov` to load the FeastKitKrylovExt extension."))
     tol_value = solver_tol == 0.0 ? T(10.0^(-fpm[3])) : T(solver_tol)
-    krylov_workspace = solver_choice === :gmres ? _feast_krylov_workspace(N, T, solver_restart) : nothing
+    krylov_workspace = solver_choice === :gmres ? _feast_krylov_workspace(N, T, solver_restart, solver_tol == 0) : nothing
 
     B_is_identity = B === nothing
     workspace = FeastWorkspaceComplex{T}(N, M0)
@@ -1353,7 +1340,7 @@ to the dense GMRES path used by the existing dense general solver.
     grci_state = FeastGRCIState{T}()
     # Custom contours need not have fpm[8] nodes. Each sweep requests two
     # jobs per actual node plus four matrix products.
-    max_rci_iterations = (2 * length(contour.Zne) + 4) * (fpm[4] + 1) + 8
+    max_rci_iterations = _feast_rci_job_budget(length(contour.Zne), fpm[4])
     rci_iteration_count = 0
 
     while true
@@ -1434,9 +1421,10 @@ to the dense GMRES path used by the existing dense general solver.
             else
                 success = _solve_banded_shifted!(workc_block, rhs_block,
                                                  shifted_mul!, solver_choice,
-                                                 _feast_inner_tol(solver_tol == 0.0, tol_value, epsout[], loop[]), solver_maxiter,
+                                                 _feast_inner_tol(solver_tol == 0, tol_value, _feast_new_probes(grci_state), N), solver_maxiter,
                                                  solver_restart; workspace=krylov_workspace,
-                                                 trial=workc_block)
+                                                 trial=workc_block,
+                                                 coupled=length(grci_state.search.parts))
                 if !success
                     info[] = Int(Feast_ERROR_NO_CONVERGENCE)
                     break
@@ -1476,7 +1464,8 @@ to the dense GMRES path used by the existing dense general solver.
     q = q_complex[:, 1:M]
     res = workspace.res[1:M]
 
-    return FeastGeneralResult{T}(lambda, q, M, res, info[], epsout[], loop[])
+    result = FeastGeneralResult{T}(lambda, q, M, res, info[], epsout[], loop[])
+    return _feast_report(result, fpm, N, M0, Emid, r)
 end
 
 function full_to_banded(A_full::Matrix{T}, k::Int) where T
@@ -1511,25 +1500,6 @@ function full_to_general_banded(A_full::Matrix{T}, k::Int) where T
     end
 
     return A_banded
-end
-
-function banded_matvec!(y::Vector{T}, A_banded::Matrix{T}, k::Int, x::Vector{T}) where T
-    # Efficient matrix-vector multiplication for banded matrices
-    # y = A_banded * x
-    
-    N = length(x)
-    fill!(y, zero(T))
-    
-    for j in 1:N
-        for i in max(1, j-k):min(N, j+k)
-            row_index = k + 1 + i - j
-            if 1 <= row_index <= size(A_banded, 1)
-                y[i] += A_banded[row_index, j] * x[j]
-            end
-        end
-    end
-    
-    return y
 end
 
 function banded_hermitian_matvec!(y::AbstractVector{Complex{T}}, A_banded::Matrix{Complex{T}},

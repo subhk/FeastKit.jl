@@ -28,3 +28,22 @@ using Test
         @test occursin(gate, ci_workflow)
     end
 end
+
+@testset "Solver catch blocks let Ctrl-C through" begin
+    # The drivers turn failures into info codes. Doing that to an
+    # InterruptException would swallow a Ctrl-C, so every catch block has to let
+    # one pass. The MPI drivers are exempt: all ranks must hear of a failure
+    # before one of them may leave a solve.
+    src = joinpath(@__DIR__, "..", "..", "src")
+    files = [joinpath(src, "core", name) for name in ("feast_rci_drivers.jl", "feast_mixed_precision.jl")]
+    for folder in ("kernel", "dense", "sparse", "banded", "matrixfree", "parallel")
+        append!(files, filter(endswith(".jl"), readdir(joinpath(src, folder); join=true)))
+    end
+    for file in files
+        lines = readlines(file)
+        for i in findall(contains(r"^\s*catch\b"), lines)
+            block = join(lines[i:min(i + 8, end)], '\n')
+            @test occursin("rethrow(", block)
+        end
+    end
+end

@@ -96,3 +96,14 @@ end
     # how many refinement loops convergence takes.
     @test allequal(loops)
 end
+
+@testset "Tall Float16 polynomial moment retains its rank" begin
+    state = FeastKit.FeastPolyRCIState{Float16}()
+    FeastKit._ensure_poly_rci_state!(state, 1024, 2)
+    state.S0[1, 1] = 1
+    state.S0[2, 2] = 0.5
+    state.S1 .= 2 .* state.S0
+    rank, reduced = FeastKit._feast_beyn_reduce!(state, eps(Float16))
+    @test rank == 2
+    @test reduced ≈ 2 * Matrix{ComplexF16}(I, 2, 2)
+end

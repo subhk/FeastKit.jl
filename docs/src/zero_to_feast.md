@@ -226,7 +226,7 @@ bounds = feast_validate_interval(A, (1.5, 3.5))
 Common issues and fixes:
 
 - Found zero eigenvalues: widen the interval or increase M0.
-- Slow/No convergence: increase `fpm[2]`, adjust `fpm[3]`, or use different integration type.
+- Slow/No convergence: increase `M0` or `fpm[2]`, adjust `fpm[3]`, or use different integration type.
 - Generalized problem instability: ensure B is SPD for symmetric problems.
 - Matrix-free solves: ensure matvec is correct and efficient; tune iterative solver options.
 

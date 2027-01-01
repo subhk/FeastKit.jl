@@ -401,20 +401,24 @@ result = feast_general(A, B, center, radius, M0=size(A, 1))
 
 ### Poor Convergence
 
-**Problem**: `result.epsout` is large
+**Problem**: `result.info == 5` or `result.epsout` is large
 
 **Solutions**:
-1. Increase integration points
+1. Give `M0` at least two columns more than the region holds eigenvalues. The
+   filter hardly damps an eigenvalue close outside the contour, so it can take
+   a single spare column. Strongly non-normal matrices may need about ten.
+
+2. Increase integration points
 ```@example cx
 fpm[8] = 48  # Full-contour quadrature points
 ```
 
-2. Increase iterations
+3. Increase iterations
 ```@example cx
 fpm[4] = 50  # More refinement iterations
 ```
 
-3. Check matrix conditioning
+4. Check matrix conditioning
 ```@example cx
 # cond has no sparse method; densify the (small) shifted matrix explicitly.
 κ = cond(Array(A - center*B))
@@ -424,7 +428,9 @@ println("Condition number: $κ")
 
 ### Eigenvalues on the Contour
 
-**Problem**: Eigenvalues exactly on the circle boundary
+**Problem**: Eigenvalues exactly on the circle boundary. Rounding decides on which
+side they are counted. If one lies on a quadrature node, the solve ends with
+`info = 5` and a warning to move the contour, or with `info = 8`.
 
 **Solution**: Move the center or radius so target eigenvalues have a margin
 inside the boundary. Recheck which eigenvalues the revised region encloses.

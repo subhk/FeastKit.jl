@@ -210,11 +210,35 @@ end
     end
 
     @testset "Count estimates respect contour coverage and probe precision" begin
+        diagonal = [fill(0.4779216, 10); fill(1.1351609, 90)]
+        zolotarev = feastinit().fpm
+        zolotarev[2] = 4
+        zolotarev[16] = 2
+        # Every Rademacher probe gives the same trace for a diagonal filter.
+        # Count roots with a decaying projector even if the solve uses a
+        # Zolotarev rule whose response stays nonzero at infinity.
+        before = copy(zolotarev)
+        for p in (1, 4)
+            @test feast_estimate_count(Diagonal(diagonal), (-1.0, 1.0); nprobe=p, fpm=zolotarev) ≈ 10 atol=0.01
+        end
+        @test zolotarev == before
+        distant = spdiagm([0.0; fill(1.0e4, 999)])
+        for nodes in (4, 5, 8)
+            params = copy(zolotarev)
+            params[2] = nodes
+            @test feast_estimate_count(distant, (-1.0, 1.0); fpm=params) ≈ 1 atol=1e-8
+            @test params[2] == nodes && params[16] == 2
+        end
+        for T in (Float32, Float64)
+            r = feast(T.(distant), (-one(T), one(T)); fpm=copy(zolotarev),
+                      subspace_size=:auto, maxiter=40)
+            @test r.converged && r.M == 1 && abs(only(r.values)) < sqrt(eps(T))
+        end
         A = Diagonal([0.0, 2.0, 4.0])
         half = feast_contour(-1.0, 1.0, feastinit().fpm)
         full = FeastKit._feast_complete_hermitian_contour(half)
         for contour in (half, full, feast_circle(0.0, 1.0))
-            params = feastinit().fpm
+            params = copy(zolotarev)  # supplied weights carry no built-in constant
             estimate = FeastKit.with_custom_contour(params, contour) do
                 feast_estimate_count(A, (-1.0, 1.0); fpm=params)
             end

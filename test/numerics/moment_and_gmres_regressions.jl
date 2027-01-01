@@ -22,6 +22,62 @@
     @test isempty(empty_result.lambda)
 end
 
+@testset "Rescaling a polynomial equation preserves the enclosed root" begin
+    # P(z) = (z - 3) diag(s(z - 0.25), z - 1.5, z - 1.5). The first
+    # inverse row shrinks like 1/s, while the other rows only have leakage.
+    for s in (1.0, 1e4), nodes in (16, 32)
+        coeffs = [diagm([0.75s, 4.5, 4.5]), diagm([-3.25s, -4.5, -4.5]),
+                  diagm([s, 1, 1])]
+        f = feastinit().fpm
+        f[8] = nodes
+        for r in (feast_srcipev!(coeffs, 2, 0.0im, 1.0, 2, copy(f)),
+                  feast_grcipev!(complex.(coeffs), 2, 0.0im, 1.0, 2, copy(f)))
+            @test r.converged && r.M == 1 && only(r.values) ≈ 0.25
+            @test length(r.res) == 1 && only(r.res) < 1e-12
+        end
+    end
+end
+
+@testset "Moment residuals resolve small equations" begin
+    # diag(s*(z-0.2)*(z-1.1), (z-1.2)*(z-2)). An unscaled global
+    # residual accepts the first contour estimate, about 0.22 in Float32.
+    for (T, s) in ((Float32, 1f-8), (Float64, 1e-18))
+        coeffs = [diagm(T[0.22s, 2.4]), diagm(T[-1.3s, -3.2]), diagm(T[s, 1])]
+        for r in (feast_srcipev!(coeffs, 2, zero(Complex{T}), one(T), 2, feastinit().fpm),
+                  feast_grcipev!(complex.(coeffs), 2, zero(Complex{T}), one(T), 2, feastinit().fpm))
+            @test r.converged && r.M == 1
+            @test only(r.values) ≈ T(0.2) atol=sqrt(eps(T))
+        end
+    end
+end
+
+@testset "Companion solves preserve roots of small equations" begin
+    for (T, s) in ((Float32, 1f-8), (Float64, 1e-18))
+        # diag(s*(z-1)*(z-2), (z-3)*(z-4)). Dropping the quadratic term
+        # of the first equation would give the spurious root 2/3.
+        coeffs = [diagm(Complex{T}[2s, 12]), diagm(Complex{T}[-3s, -7]),
+                  diagm(Complex{T}[s, 1])]
+        original = deepcopy(coeffs)
+        sparse_coeffs = sparse.(coeffs)
+        center, radius = Complex{T}(0), T(2.1)
+        for r in (feast_polynomial(coeffs, center, radius),
+                  feast_gcsrpev!(sparse_coeffs, 2, center, radius, 2, feastinit().fpm))
+            @test r.converged && r.M == 2
+            @test sort(real.(r.values)) ≈ T[1, 2]
+            @test r.epsout == maximum(r.res)
+            @test all(λ -> abs((λ - 1) * (λ - 2)) < 50eps(T), r.values)
+        end
+        @test coeffs == original && sparse_coeffs == original
+        # A small reported companion residual cannot certify a root of P.
+        wrong = FeastGeneralResult{T}(Complex{T}[2/3], reshape(Complex{T}[1, 0], 2, 1),
+                                      1, T[0], Int(Feast_SUCCESS), zero(T), 1)
+        balanced = FeastKit._feast_equilibrate_polynomial(coeffs)
+        checked = FeastKit._feast_check_companion!(wrong, balanced, feastinit().fpm)
+        @test checked.info == Int(Feast_ERROR_NO_CONVERGENCE)
+        @test checked.epsout > T(0.01)
+    end
+end
+
 @testset "GMRES warm starts preserve uniform pencil scaling" begin
     n = 8
     interval = (0.5, 2.5)
@@ -57,6 +113,26 @@ end
     @test result.converged
     @test sort(real.(result.values)) ≈ [0.7, 1.2, 1.3]
     @test maximum(result.res) < 1e-12
+
+    # The surviving 1.2 root dominates the projected moments when the
+    # first equation is scaled up. The other two roots are unchanged.
+    scaled = [Diagonal([1e8, 1., 1., 1.]) * C for C in coeffs]
+    for r in (feast_srcipev!(scaled, 2, 1.0 + 0im, 0.6, 4, copy(f)),
+              feast_grcipev!(complex.(scaled), 2, 1.0 + 0im, 0.6, 4, copy(f)))
+        @test r.converged && r.M == 3
+        @test sort(real.(r.values)) ≈ [0.7, 1.2, 1.3]
+        @test maximum(r.res) < 1e-12
+    end
+
+    # An orthogonal change of variables spreads the suppressed inverse
+    # column across every row. Test both directions of equation scaling.
+    Q = [1 1 1 1; 1 -1 1 -1; 1 1 -1 -1; 1 -1 -1 1] ./ 2
+    for s in (1e-10, 1e10)
+        mixed = [Diagonal([s, 1., 1., 1.]) * C * Q for C in coeffs]
+        r = feast_srcipev!(mixed, 2, 1.0 + 0im, 0.6, 4, copy(f))
+        @test r.converged && r.M == 3
+        @test sort(real.(r.values)) ≈ [0.7, 1.2, 1.3]
+    end
 
     # The custom nodes control both the moment sweep and the companion retry.
     c = feast_circle(1., 0.6)
@@ -112,6 +188,9 @@ end
     @test values ≈ [1.5]
     poly = Diagonal.(([0.91, -1.2, -20., -21.], [-2., 1., 1., 1.], [1., 0., 0., 0.]))
     status, _ = raw_solve(poly, feast_circle(1.0, 0.6), 1.0 + 0im, 0.6)
+    @test status == Int(FeastKit.Feast_ERROR_NO_CONVERGENCE)
+    scaled = [Diagonal([1e8, 1., 1., 1.]) * C for C in poly]
+    status, _ = raw_solve(scaled, feast_circle(1.0, 0.6; n=64), 1.0 + 0im, 0.6)
     @test status == Int(FeastKit.Feast_ERROR_NO_CONVERGENCE)
 end
 

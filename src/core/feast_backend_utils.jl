@@ -40,6 +40,15 @@ end
 
 # Serial Feast execution
 # All matrix types (dense and sparse) use the FEAST contour integration solver
+function feast_serial(A::Union{Matrix,SparseMatrixCSC}, ::Nothing, interval, M0, fpm; solver_options...)
+    solve = if eltype(A) <: Real
+        A isa Matrix ? feast_syev! : feast_scsrev!
+    else
+        A isa Matrix ? feast_heev! : feast_hcsrev!
+    end
+    return solve(A, interval..., M0, fpm; solver_options...)
+end
+
 function feast_serial(A::AbstractMatrix, B::AbstractMatrix, interval::Tuple{T,T}, M0::Int, fpm::Vector{Int}; solver_options...) where T<:Real
     Emin, Emax = interval
     elem_type = eltype(A)
@@ -72,6 +81,11 @@ function feast_serial(A::AbstractMatrix, B::AbstractMatrix, interval::Tuple{T,T}
     else
         throw(ArgumentError("Unsupported element type $(elem_type) in feast_serial"))
     end
+end
+
+function feast_general_serial(A::Union{Matrix,SparseMatrixCSC}, ::Nothing, center, radius, M0, fpm; solver_options...)
+    solve = A isa Matrix ? feast_geev! : feast_gcsrev!
+    return solve(A, center, radius, M0, fpm; solver_options...)
 end
 
 function feast_general_serial(A::AbstractMatrix{Complex{T}}, B::AbstractMatrix{Complex{T}},

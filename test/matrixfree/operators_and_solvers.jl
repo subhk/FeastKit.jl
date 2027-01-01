@@ -329,6 +329,17 @@ end
         @test sort(real.(result.lambda[1:result.M])) ≈ collect(1.0:n) atol=1e-8
     end
 
+    @testset "Empty matrix-free quadratic spectrum" begin
+        E = Matrix{ComplexF64}(I, 2, 2)
+        coeffs = [LinearOperator{ComplexF64}(DenseTestMul(A), (2, 2)) for A in (-4E, zero(E), E)]
+        companion = [zero(E) E; 4E zero(E)]
+        solve! = (Y, z, X) -> (Y .= (z * I - companion) \ X)
+        r = feast_polynomial(coeffs, 0.0im, 0.5; M0=4, solver=solve!)
+        @test r.converged && r.M == 0
+        @test isempty(r.values) && isempty(r.res)
+        @test size(r.vectors) == (2, 0)
+    end
+
     @testset "Typed Custom Contour Lookup" begin
         fpm = zeros(Int, 64)
         feastinit!(fpm)
@@ -372,6 +383,18 @@ end
         # Test invalid interval
         A_op_sym = LinearOperator{Float64}(A_mul!, (n, n), issymmetric=true)
         @test_throws ArgumentError feast(A_op_sym, B_op, (1.0, 0.5))  # Emin > Emax
+    end
+
+    @testset "Tall Float16 subspaces retain their active directions" begin
+        for n in (1023, 1024, 2048)
+            diagonal = fill(Float16(4), n)
+            diagonal[1] = 1
+            op = FeastLinearOperator{Float16}((y, x) -> (y .= diagonal .* x),
+                                              (n, n); issymmetric=true)
+            solve_shift! = (Y, z, X) -> (Y .= X ./ (z .- diagonal))
+            result = feast(op, (Float16(0.5), Float16(1.5)); M0=2, solver=solve_shift!)
+            @test result.converged && result.M == 1 && only(result.values) ≈ Float16(1)
+        end
     end
 
     @testset "Custom Contour Integration" begin

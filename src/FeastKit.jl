@@ -147,7 +147,7 @@ function _feast_bicgstab_solution end
 
 # MPI is likewise optional, provided by FeastKitMPIExt. Availability is decided
 # at call time by `mpi_available`, so loading FeastKit never starts MPI.
-# MPI_AVAILABLE[] = true forces MPI to be treated as available.
+# MPI_AVAILABLE[] = true opts into automatic selection of a live MPI runtime.
 const MPI_AVAILABLE = Ref(false)
 _mpi_extension_loaded() = Base.get_extension(@__MODULE__, :FeastKitMPIExt) !== nothing
 

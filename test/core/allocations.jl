@@ -82,6 +82,29 @@ function _repeat_feast_poly_solve_step!(ijob, dmax, N, Ze, work, workc, Aq, Bq,
 end
 
 @testset "Allocation helper regressions" begin
+    @testset "Trial basis normalization, $T" for T in (Float32, Float64, ComplexF32, ComplexF64)
+        n, m = 1024, 32
+        work = fill(T(2), n, m + 2)
+        block = view(work, :, 2:m+1)
+        seed! = T <: Real ? FeastKit._feast_seeded_subspace! : FeastKit._feast_seeded_subspace_complex!
+        reference = seed!(Matrix{T}(undef, n, m))
+        seed!(block)
+        # Allow the deterministic generator, but no copy of each column.
+        @test (@allocated seed!(block)) < sizeof(block) ÷ 2
+        @test block == reference
+        @test all(x -> norm(x) ≈ 1, eachcol(block))
+        @test all(==(T(2)), view(work, :, 1)) && all(==(T(2)), view(work, :, m+2))
+        fpm = feastinit().fpm
+        probes = similar(reference)
+        FeastKit._feast_scale_probes!(probes, reference, fpm)
+        @test (@allocated FeastKit._feast_scale_probes!(probes, reference, fpm)) < 1024
+        @test probes == reference
+        fpm[5] = 1
+        fill!(block, T(1))
+        fill!(probes, T(0))
+        @test FeastKit._feast_scale_probes!(probes, block, fpm) == reference
+    end
+
     @testset "In-place interval reorder" begin
         # Values inside the interval should be compacted to the front while
         # preserving the matching eigenvector columns.
@@ -315,6 +338,20 @@ end
         @test norm(src - Q * (Q' * src)) <= 1.0e-12
     end
 
+    @testset "QR compression reuses the product workspace" begin
+        n, m = 512, 12
+        src = Matrix{ComplexF64}(I, n, m)
+        src[:, end] .= view(src, :, 1)
+        original = copy(src)
+        ref, basis, scratch = similar(src), similar(src), similar(src)
+        plain = () -> FeastKit._feast_qr_compress!(ref, src, m)
+        reuse = () -> FeastKit._feast_qr_compress!(basis, src, m; scratch)
+        @test plain() == reuse() == m - 1
+        @test (@allocated reuse()) + sizeof(src) ÷ 2 < (@allocated plain())
+        @test src == original
+        @test view(basis, :, 1:m-1) ≈ view(ref, :, 1:m-1)
+    end
+
     @testset "Dense Hermitian solver compresses oversized projected subspaces" begin
         n = 80
         A = Matrix(Diagonal(collect(1.0:n)))
@@ -464,6 +501,67 @@ end
         @test bytes < 1_300_000
     end
 
+    @testset "Sparse solves reuse the promoted RHS, $T" for T in (Float32, Float64, ComplexF32, ComplexF64)
+        n, m = 256, 6
+        A = spdiagm(T.(1:n))
+        rhs = ones(T, n, m)
+        dest = similar(rhs, Complex{real(T)})
+        factors = [lu(z * I - A) for z in (1.0im, 2.0im)]
+        buffers = FeastKit._feast_factor_buffers(A, rhs)
+        for active in (m, m ÷ 2)
+            block = view(rhs, :, 1:active)
+            result = view(dest, :, 1:active)
+            fill!(block, active)
+            FeastKit._feast_factor_solve!(result, factors[1], block, buffers, true)
+            solve = () -> FeastKit._feast_factor_solve!(result, factors[2], block, buffers, false)
+            solve()
+            @test (@allocated solve()) < sizeof(block)
+            @test (2.0im * I - A) * result ≈ block rtol=sqrt(eps(real(T)))
+            @test all(==(active), block)
+        end
+    end
+
+    @testset "Counting follows the storage of the left matrix" begin
+        n = 256
+        A = spdiagm(collect(1.0:n))
+        sparse_B = spdiagm(ones(n))
+        wrapped = Symmetric(UpperTriangular(Diagonal(ones(n))))
+        @test FeastKit._materialize_matrix(wrapped) isa SparseMatrixCSC{Float64,Int}
+        @test FeastKit._materialize_pencil(A, sparse_B) === (A, sparse_B)
+        narrow = SparseMatrixCSC{Float64,Int32}(sparse_B)
+        @test last(FeastKit._materialize_pencil(A, narrow)) isa SparseMatrixCSC{Float64,Int}
+        for region in (((0.5, 3.5),), (2.0 + 0im, 1.5))
+            estimate = B -> feast_estimate_count(A, region...; B, nprobe=4)
+            reference = estimate(sparse_B)
+            @test 2.9 < reference < 3.1
+            sparse_bytes = @allocated estimate(sparse_B)
+            for B in (Matrix(sparse_B), UpperTriangular(Diagonal(ones(n))),
+                      Hermitian(Matrix(sparse_B)), wrapped)
+                @test estimate(B) ≈ reference
+                # Sparse conversion can allocate index arrays, but no dense
+                # n × n coefficient or shifted matrix should be created.
+                @test (@allocated estimate(B)) < sparse_bytes + sizeof(Float64) * n^2 ÷ 2
+            end
+        end
+    end
+
+    @testset "Endpoint refinement promotes only clustered columns" for T in (Float32, ComplexF32)
+        n, m = 1024, 32
+        values = Float32.(1:m)
+        values[2] = 1.0001f0
+        expected = copy(values)
+        X = Matrix{T}(I, n, m)
+        AQ = X * Diagonal(values)
+        pencil = (AQ, Matrix{T}(I, m, m), Matrix{T}(I, m, m), Float32[])
+        perm = zeros(Int, m)
+        refine = () -> FeastKit._feast_refine_endpoint_cluster!(
+            values, X, pencil, perm, m, 1f0, 1f-7, 0.005f0)
+        refine()
+        @test (@allocated refine()) < sizeof(AQ)
+        @test values ≈ expected
+        @test abs.(X) ≈ Matrix{Float32}(I, n, m)
+    end
+
     @testset "Dense standard solver avoids generalized identity workspace" begin
         n = 40
         A = Matrix(Symmetric(diagm(0 => collect(range(1.0, 4.0; length=n)),
@@ -546,6 +644,28 @@ end
         generic_bytes = @allocated z * spdiagm(0 => fill(one(ComplexF64), n)) - A_sparse
         helper_bytes = @allocated FeastKit._feast_sparse_shifted_identity_minus(A_sparse, z)
         @test helper_bytes < generic_bytes
+    end
+
+    @testset "Sparse shifts omit stored zeros, $T" for T in (Float32, Float64, ComplexF32, ComplexF64)
+        n = 256
+        # SymTridiagonal stores both off-diagonals even when they are zero.
+        A = sparse(SymTridiagonal(T.(1:n), zeros(T, n-1)))
+        before = copy(A)
+        z = Complex{real(T)}(1, 2)
+        shifted = FeastKit._feast_shifted_complex(A, nothing, z)
+        @test nnz(shifted) == n
+        @test shifted == z * I - A
+        @test A.colptr == before.colptr && rowvals(A) == rowvals(before) && nonzeros(A) == nonzeros(before)
+
+        # Include a missing diagonal above and below populated entries,
+        # an empty column and an exact cancellation at the shift.
+        B = sparse([1, 3, 1, 4, 4], [1, 1, 2, 2, 4], T[1, 2, 3, 4, 5], 4, 4)
+        for shift in (z, one(z), zero(z))
+            S = FeastKit._feast_shifted_complex(B, nothing, shift)
+            @test Matrix(S) == shift * I - Matrix(B)
+            @test all(!iszero, nonzeros(S))
+            @test all(j -> issorted(view(rowvals(S), nzrange(S, j))), axes(S, 2))
+        end
     end
 
     @testset "Dense general standard avoids explicit identity matrix" begin
@@ -948,35 +1068,6 @@ end
                                            copy(complex_sym_fpm_three))
         @test banded_complex_sym_three_loop_bytes <=
               round(Int, 1.55 * banded_complex_sym_one_loop_bytes)
-    end
-
-    @testset "Threaded moment helpers avoid avoidable temporaries" begin
-        n = 48
-        M0 = 8
-        A = Matrix(Diagonal(collect(1.0:n)))
-        B = Matrix{Float64}(I, n, n)
-        A_sparse = sparse(A)
-        B_sparse = sparse(B)
-        fpm = zeros(Int, 64)
-        feastinit!(fpm)
-        fpm[1] = 0
-        fpm[2] = 6
-        fpm[4] = 1
-        contour = FeastKit.feast_contour(5.5, 18.5, fpm)
-        work = randn(n, M0)
-
-        FeastKit.pfeast_compute_moments_threaded(A, B, work, contour, M0)
-        FeastKit.pfeast_compute_sparse_moments_threaded(A_sparse, B_sparse, work, contour, M0)
-        dense_bytes = @allocated FeastKit.pfeast_compute_moments_threaded(A, B, work,
-                                                                          contour, M0)
-        sparse_bytes = @allocated FeastKit.pfeast_compute_sparse_moments_threaded(A_sparse,
-                                                                                 B_sparse,
-                                                                                 work,
-                                                                                 contour,
-                                                                                 M0)
-
-        @test dense_bytes < 600_000
-        @test sparse_bytes < 420_000
     end
 
     @testset "Matrix-free complex workspace has RHS scratch" begin

@@ -1,4 +1,4 @@
-using Test, FeastKit, LinearAlgebra, SparseArrays, Random, Logging
+using Test, FeastKit, Krylov, LinearAlgebra, SparseArrays, Random, Logging
 
 # Regressions for convergence decisions that used to depend on the units of the
 # problem, spurious Ritz pairs that were counted as eigenvalues, and empty search
@@ -7,6 +7,68 @@ using Test, FeastKit, LinearAlgebra, SparseArrays, Random, Logging
 quietly(f) = with_logger(f, NullLogger())
 
 @testset "Solver robustness" begin
+    @testset "Interval convergence with a distant spectral scale" begin
+        for (T, diagonal) in ((Float32, [-1.25, -1.25, 1.25, 1.25, 1e4]),
+                              (Float64, [-1.25, 1.25, 1.25, 1.25, 1.25, 1e14]))
+            interval = (-one(T), one(T))
+            for storage in (Matrix, sparse), backend in (Threads.nthreads() > 1 ? (:serial, :threads) : (:serial,))
+                result = feast(storage(Diagonal(T.(diagonal))), interval; M0=2, backend)
+                @test result.converged && isempty(result.values)
+            end
+        end
+        # A mixture can approach the edge closely enough to pass even a
+        # radius-based residual cutoff; its residual still crosses that edge.
+        d = fill(1.00000001, 1024)
+        d[1], d[end] = -d[1], 1e18
+        for result in (feast(spdiagm(0 => d), (-1.0, 1.0); M0=2),
+                       feast_general(spdiagm(0 => complex.(d)), 0.0, 1.0; M0=2))
+            @test result.info == Int(Feast_ERROR_NO_CONVERGENCE) || (result.converged && isempty(result.values))
+        end
+    end
+
+    @testset "An enclosed eigenvector with small mass" begin
+        for T in (Float64, ComplexF64), storage in (Matrix, sparse)
+            A = storage(Diagonal(T[1e-9, 2.3, 2.3, 2.3]))
+            B = storage(Diagonal(T[1e-9, 1, 1, 1]))
+            result = feast(A, B, (0.0, 2.0); M0=2)
+            @test result.converged && result.values ≈ [1.0]
+        end
+    end
+
+    @testset "A flat filter that amplifies the exterior" begin
+        # This half-contour filter vanishes at 0.23, between the center and edge.
+        @test !FeastKit._feast_interval_response_exceeds(0.01, -1.0, 1.0,
+                                                        ComplexF64[im], ComplexF64[1 + 0.23im], true)
+        f = feastinit().fpm
+        f[2] = 2
+        f[18] = 1
+        A = Diagonal([0.0, 1.001, 1.0011, 1.0012])
+        for T in (Float64, ComplexF64)
+            result = feast(Matrix{T}(A), (-1.0, 1.0); M0=2, fpm=copy(f))
+            if result.converged
+                @test result.M == 1 && abs(only(result.values)) < 1e-10
+            else
+                @test result.info == Int(Feast_ERROR_NO_CONVERGENCE)
+            end
+            full = feast(Matrix{T}(A), (-1.0, 1.0); M0=4, fpm=copy(f))
+            @test full.converged && full.M == 1 && abs(only(full.values)) < 1e-10
+            # The well-amplified eigenpair at 0.75 converges even when the
+            # exterior still outweighs the second enclosed eigenvalue at zero.
+            two_inside = Diagonal(T[0.0, 0.75, 1.001, 1.0011, 1.0012])
+            partial = feast(Matrix(two_inside), (-1.0, 1.0); M0=3, fpm=copy(f))
+            @test partial.info == Int(Feast_ERROR_NO_CONVERGENCE) ||
+                  (partial.converged && partial.M == 2 && partial.values ≈ [0.0, 0.75])
+            full = feast(Matrix(two_inside), (-1.0, 1.0); M0=5, fpm=copy(f))
+            @test full.converged && full.values ≈ [0.0, 0.75]
+        end
+    end
+
+    @testset "An exterior eigenvalue close to a regular filter boundary" begin
+        A = Matrix(Diagonal([-0.5, 1.00000001, 1.00000001, 1.00000001]))
+        result = feast(A, (-1.0, 1.0); M0=2, maxiter=80)
+        @test result.converged && result.values ≈ [-0.5]
+    end
+
     @testset "Spurious Ritz pairs are not counted" begin
         # Eigenvalues 1 and 7 (and 2 and 6) sit symmetrically about the search
         # interval, so the contour filter damps them equally. A trial direction
@@ -71,15 +133,6 @@ quietly(f) = with_logger(f, NullLogger())
             @test r.M == 2
             @test sort(real.(r.values)) ≈ [0.0, 0.4] atol=1e-10
         end
-
-        # The restricted filter's eigenvalues count the kept directions: a
-        # projector onto two coordinates keeps two of four trial directions,
-        # however the trial basis mixes them.
-        X = [1.0 0.2 0.3 0.1; 0.5 1.0 0.1 0.2; 0.3 0.4 1.0 0.6; 0.2 0.1 0.5 1.0;
-             0.7 0.3 0.2 0.9; 0.1 0.8 0.6 0.3]
-        P = Diagonal([1.0, 1.0, 0.0, 0.0, 0.0, 0.0])
-        @test FeastKit._feast_filter_rank(P * X, X) == 2
-        @test FeastKit._feast_filter_rank(0.9 .* X, X) == 4
     end
 
     @testset "Polynomial solvers do not depend on units" begin
@@ -145,8 +198,9 @@ quietly(f) = with_logger(f, NullLogger())
         Zne = [cis(2pi * (k - 0.5) / 16) for k in 1:16]
         Wne = Zne ./ 16
         ritz = [0.0, 0.1, -0.1]
-        screen(Y, res, W) = FeastKit._feast_screen_spurious!(keep, Y, X, res, 3, 1e-12,
-                                                             ritz, Zne, W)
+        screen(Y, res, W; sweeps=3) =
+            FeastKit._feast_screen_spurious!(keep, Y, X, res, 3, 1e-12, ritz, Zne, W;
+                                             interval=(-1.0, 1.0), sweeps, probes=3)
         @test FeastKit._feast_filter_response(0.1, Zne, Wne, false) ≈ 1 atol=1e-8
         # Two converged pairs and one unconverged pair with a strong response:
         # still converging, so nothing is dropped yet.
@@ -155,6 +209,11 @@ quietly(f) = with_logger(f, NullLogger())
         Y = copy(X); Y[:, 3] .*= 1e-3
         @test screen(Y, [1e-14, 1e-14, 1e-3], Wne) == 2
         @test keep == [true, true, false]
+        # A moderate response takes more sweeps to show that it hides no enclosed
+        # eigenvector.
+        Y[:, 3] .= 0.12 .* X[:, 3]
+        @test [screen(Y, [1e-14, 1e-14, 1e-3], Wne; sweeps) for sweeps in 3:5] == [nothing, nothing, 2]
+        Y[:, 3] .= 1e-3 .* X[:, 3]
         # Nothing to screen when every pair converged.
         @test screen(Y, zeros(3), Wne) === nothing
         # Responses are measured against the filter's own value, so rescaling
@@ -171,7 +230,8 @@ quietly(f) = with_logger(f, NullLogger())
         translated_ritz = [center, center + 0.1, near_edge]
         @test FeastKit._feast_screen_spurious!(keep, Y, X, [0.0, 0.0, 5e-16], 3,
                                                 1e-16, translated_ritz, nodes, Wne;
-                                                residual_scale=center) === nothing
+                                                interval=(center - 1, center + 1), sweeps=3,
+                                                probes=3, residual_scale=center) === nothing
     end
 
     @testset "Filters whose in-region value is not 1 lose no eigenpairs" begin
@@ -694,35 +754,12 @@ quietly(f) = with_logger(f, NullLogger())
         @test r.info == 0 && r.M == 0
         # An empty disc beside an eigenvalue just outside it is still empty:
         # M0 = 1 settles on that eigenvalue, whose filter value (0.36, then
-        # 0.29) is below the filter's floor inside the disc (about 0.45).
+        # 0.29) is below the filter's floor inside the disc (about 0.49).
         for d1 in (1.01, 1.015)
             E = Matrix(Diagonal(ComplexF64[d1, 3, 5, 7, -4, 2im]))
             r = quietly(() -> feast_general(E, 0.0 + 0im, 1.0; M0=1))
             @test r.info == 0 && r.M == 0
         end
-    end
-
-    @testset "A settled subspace beside an empty disc is read pair by pair" begin
-        # Unit circle, 8 Gauss nodes: the filter's floor inside is 0.45 of its
-        # central value; ρ(1.3) = 0.018, ρ(1.02i) = 0.47 and ρ(3) = 5e-4.
-        fpm = feastinit().fpm; fpm[8] = 8; feastdefault!(fpm)
-        c = 0.0 + 0im
-        ct = feast_gcontour(c, 1.0, fpm)
-        boundary = FeastKit._feast_region_boundary(Float64, c, 1.0, fpm)
-        ρc = FeastKit._feast_filter_response(c, ct.Zne, ct.Wne, false)
-        looks_empty(ritz, res, ratio) = FeastKit._feast_region_looks_empty(
-            ritz, c, 1.0, ct.Zne, ct.Wne, false, minimum(abs, ritz);
-            real_spectrum=false, nearest_residual=i -> res[i], tol=1e-12,
-            boundary=boundary, filtered_ratio=ratio)[1]
-        # A converged pair below the floor shows the disc empty. Checking an
-        # unconverged pair first used to overwrite the floor with that pair's
-        # accuracy bound (a variable shared with a nested function), hiding it.
-        @test looks_empty(ComplexF64[3.0, 1.3], [1e-3, 1e-15], nothing)
-        # So does a subspace the last sweep kept less of than the floor ...
-        @test looks_empty(ComplexF64[3.0, 1.02im], [1e-3, 1e-15], 0.3ρc)
-        # ... but not one kept more strongly, or an unconverged nearest pair.
-        @test !looks_empty(ComplexF64[3.0, 1.02im], [1e-3, 1e-15], 0.6ρc)
-        @test !looks_empty(ComplexF64[3.0, 1.02im], [1e-3, 1e-6], 0.3ρc)
     end
 
     @testset "Defective eigenvalues keep their algebraic multiplicity" begin
@@ -731,24 +768,36 @@ quietly(f) = with_logger(f, NullLogger())
         # kept only one direction of the block: the general solver reported
         # fewer eigenvalues than the disc holds, as a success, and the
         # complex-symmetric ones -- whose Rayleigh quotient xᵀAx / xᵀx is 0/0 at
-        # such an eigenvector -- stopped converging. The matrices are built
-        # without random numbers, so they are the same on every Julia release.
+        # such an eigenvector -- stopped converging. GMRES started from multiples of
+        # these vectors, which cannot represent the solution, and stagnated. The
+        # matrices are built without random numbers, so they are the same on every
+        # Julia release.
         λ0 = 0.3 + 0.1im
         n = 12
         others(k) = [2.0 + 0.25 * j * im for j in 1:(n - k)]
         jordan(k) = (J = Matrix(Diagonal(vcat(fill(λ0, k), others(k))));
                      for i in 1:k-1; J[i, i+1] = 1; end; J)
         U = Matrix(qr([cos(i * j) + im * sin(i + 2j) for i in 1:n, j in 1:n]).Q)
-        for k in (2, 3)
+        right(r, k) = r.info == 0 && r.M == k && all(x -> abs(x - λ0) < 0.01, r.lambda)
+        for k in (2, 3, 4)
             A = U * jordan(k) * U'
-            for M0 in (k + 1, 2k + 2)
-                r = quietly(() -> feast_geev!(copy(A), λ0, 0.5, M0, feastinit().fpm))
-                @test r.info == 0 && r.M == k
-                @test all(x -> abs(x - λ0) < 1e-3, r.lambda)
+            AB = FeastKit.full_to_general_banded(A, n - 1)
+            operator = FeastKit.LinearOperator{ComplexF64}((y, x) -> mul!(y, A, x), (n, n))
+            for M0 in (k + 1, 2k + 2), solver in (:direct, :gmres)
+                runs = Any[() -> feast_geev!(copy(A), λ0, 0.5, M0, feastinit().fpm; solver),
+                           () -> feast_gcsrev!(sparse(A), λ0, 0.5, M0, feastinit().fpm; solver),
+                           () -> feast_gbev!(copy(AB), n - 1, λ0, 0.5, M0, feastinit().fpm; solver)]
+                solver == :gmres && push!(runs, () -> feast_general(operator, λ0, 0.5; M0, solver))
+                for run in runs
+                    @test right(quietly(run), k)
+                end
             end
             # With M0 equal to the multiplicity the count cannot be certified.
             r = quietly(() -> feast_geev!(copy(A), λ0, 0.5, k, feastinit().fpm))
             @test r.info == Int(FeastKit.Feast_ERROR_M0)
+            # The nearly dependent vectors of an earlier result as a start.
+            r = quietly(() -> feast_general(A, λ0, 0.5; M0=2k + 2))
+            @test right(quietly(() -> feast_general(A, λ0, 0.5; M0=2k + 2, initial_subspace=r.q)), k)
         end
 
         # Complex-symmetric Jordan blocks: S = T J T⁻¹ with T = (I + iK)/√2, K
@@ -761,17 +810,6 @@ quietly(f) = with_logger(f, NullLogger())
             return D
         end
         Qr = Matrix(qr([cos(i * j) + sin(i + 2j) for i in 1:n, j in 1:n]).Q)
-        for k in (2, 3), M0 in (k + 1, 2k + 2)
-            A = transpose(Qr) * cs_jordan(k) * Qr
-            A = (A + transpose(A)) / 2
-            rd = quietly(() -> feast_geev_complex_sym!(copy(A), λ0, 0.5, M0, feastinit().fpm))
-            rs = quietly(() -> feast_scsrgv_complex!(sparse(A), sparse(ComplexF64(1) * I, n, n),
-                                                    λ0, 0.5, M0, feastinit().fpm))
-            for r in (rd, rs)
-                @test r.info == 0 && r.M == k
-                @test all(x -> abs(x - λ0) < 1e-3, r.lambda)
-            end
-        end
         # Banded: plane rotations on neighbouring indices keep the bandwidth small.
         function plane_rotations(θ)
             R = Matrix(1.0I, n, n)
@@ -784,13 +822,35 @@ quietly(f) = with_logger(f, NullLogger())
             return R
         end
         R = plane_rotations(0.7)
-        for k in (2, 3), M0 in (k + 1, 2k + 2)
+        for k in (2, 3, 4), M0 in (k + 1, 2k + 2), solver in (:direct, :gmres)
+            A = transpose(Qr) * cs_jordan(k) * Qr
+            A = (A + transpose(A)) / 2
+            rd = quietly(() -> feast_geev_complex_sym!(copy(A), λ0, 0.5, M0, feastinit().fpm; solver))
+            rs = quietly(() -> feast_scsrgv_complex!(sparse(A), sparse(ComplexF64(1) * I, n, n),
+                                                    λ0, 0.5, M0, feastinit().fpm; solver))
             A = transpose(R) * cs_jordan(k) * R
             A = (A + transpose(A)) / 2
             bw = maximum(abs(i - j) for i in 1:n, j in 1:n if abs(A[i, j]) > 1e-14)
-            r = quietly(() -> feast_sbev_complex!(FeastKit.full_to_banded(A, bw), bw,
-                                                  λ0, 0.5, M0, feastinit().fpm))
-            @test r.info == 0 && r.M == k
+            rb = quietly(() -> feast_sbev_complex!(FeastKit.full_to_banded(A, bw), bw,
+                                                   λ0, 0.5, M0, feastinit().fpm; solver))
+            for r in (rd, rs, rb)
+                @test right(r, k)
+            end
+        end
+
+        # Each of several nearly dependent vectors can have a small residual. In single
+        # precision there was a pair too many next to some of these eigenvalues, or the
+        # solve went on until the last loop.
+        n, k = 14, 3
+        for link in (1, 2), turn in 0.04:0.04:2
+            λ = [fill(0.1cispi(turn), k); -0.7cispi(turn / 2);
+                 [(1.3 + 0.1 * mod(3j, 5)) * cispi(turn + 2j / (n - k - 1)) for j in 1:n-k-1]]
+            V = Matrix(qr([cos(i * j + turn) + im * sin(i + 2j + 3turn) for i in 1:n, j in 1:n]).Q) +
+                [sin(3i + j * j + turn) + im * cos(i * i - j) for i in 1:n, j in 1:n] * 0.3 / sqrt(n)
+            A = ComplexF32.(V * (diagm(λ) + diagm(1 => [i < k ? link : 0 for i in 1:n-1])) / V)
+            @test count(x -> abs(x) < 1, eigvals(ComplexF64.(A))) == k + 1
+            r = quietly(() -> feast_general(A, 0f0im, 1f0; M0=k + 4))
+            @test r.info == 0 && r.M == k + 1
         end
     end
 

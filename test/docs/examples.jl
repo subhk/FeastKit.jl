@@ -169,7 +169,7 @@ end
             Base.include_string(sandbox,code)
             name = heading == "### Type Stability" ? :solve :
                    file == "contributing.md" ? :my_function : :feast_sygv!
-            @test getfield(sandbox,name) isa Function
+            @test Base.invokelatest(getfield, sandbox, name) isa Function
             if heading == "### Type Stability"
                 @test Core.eval(sandbox, :(solve(Matrix{Float64}(I,2,2),ones(2)))) == ones(2)
             else

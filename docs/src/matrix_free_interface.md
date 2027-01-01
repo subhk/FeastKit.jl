@@ -140,9 +140,10 @@ Use `initial_subspace=previous.vectors` to seed a related solve, or
 heuristic width. Matrix-free sizing does not run a direct count estimator.
 Built-in solvers warm-start every shifted solve from the best multiple of its
 trial vector, so they only solve for a correction whose size shrinks with the
-eigen-residual; their default relative tolerance is a fixed `1e-3`, which
-therefore does not limit the outer accuracy. Set `solver_opts.rtol` to change
-it. Custom callbacks retain control over their own tolerances and receive
+eigen-residual; their default relative tolerance of `1e-3` therefore does not
+limit the outer accuracy. It is tighter in the first sweep, which starts from
+random vectors that may hold little of an eigenvector. Set `solver_opts.rtol` to
+change it. Custom callbacks retain control over their own tolerances and receive
 `B*Q` as before; pass `warm_start=true` to `feast_matfree_srci!` or
 `feast_matfree_grci!` to give them the correction systems instead. Mixed precision requires assembled dense matrices.
 `tol`, `maxiter`, and `quadrature_points` have the same meaning as in assembled

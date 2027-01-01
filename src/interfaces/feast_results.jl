@@ -40,7 +40,7 @@ function _feast_status_message(info::Int)
     info == 2 && return "Subspace too small or invalid; increase subspace_size (M0) or narrow the search region"
     info == 3 && return "Invalid interval; use finite endpoints with Emin < Emax"
     info == 4 && return "Invalid contour; use a finite center and a positive radius"
-    info == 5 && return "Not converged; increase maxiter, check subspace_size, or tighten the shifted solver tolerance"
+    info == 5 && return "Not converged; increase subspace_size (M0) or maxiter, or tighten the shifted solver tolerance"
     info == 6 && return "Allocation failed; reduce subspace_size or the problem size"
     info == 7 && return "Solver failed; check the shifted systems and solver settings"
     info == 8 && return "Factorization or reduced eigensolve failed; check the matrix pencil and contour"

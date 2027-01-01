@@ -184,3 +184,16 @@ end
     @test iter_result.M == direct.M
     @test isapprox(sort(iter_result.lambda), sort(direct.lambda); atol=1e-5)
 end
+
+@testset "max_iter limits the refinement loops" begin
+    A = spdiagm(-1 => fill(0.1, 39), 0 => collect(1.0:40), 1 => fill(0.1, 39))
+    B = sparse(1.0I, 40, 40)
+    fpm = feastinit().fpm
+    solve(limit...) = feast_scsrgv_iterative!(A, B, 0.5, 4.7, 5, fpm, limit...)
+    full = solve()
+    @test full.converged && full.M == 4 && full.loop > 1
+    limited = solve(1)
+    @test limited.loop == 1 && limited.info == Int(Feast_ERROR_NO_CONVERGENCE)
+    @test fpm[4] == 20
+    @test_throws ArgumentError solve(0)
+end
